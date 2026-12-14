@@ -1334,6 +1334,74 @@ CV", che offre solo un punto esplicito per accorgersene, e con lo stesso costo d
 chiamate LLM che ha reso conveniente derivare la seniority dal profilo invece di chiederla
 (§7).
 
+## 11quinquies. Annunci di Milano persi (dicembre 2026)
+
+Un controllo sui dati veri ha trovato il filtro città a scartare circa 180 annunci buoni.
+Nessuno dei difetti dava un errore: gli annunci non comparivano, e basta.
+
+**Il luogo si riconosce per parola, non per uguaglianza** (`pipeline/places.py`). "Milano
+MI", "Milan, Italy" e "Lanza, Milano" erano tre città diverse da "Milano". Valgono Milano e
+la sua provincia; Monza e Brianza no, per scelta di Filippo. Un paese o una regione da soli
+sono una città *non dichiarata*. Il comune si confronta come pezzo intero: cercato come
+parola, "Magnago" prendeva anche "Cassano Magnago", in provincia di Varese. Il filtro rilegge
+il testo della fonte invece di fidarsi della colonna `city`, così ripara anche le righe
+salvate con le regole vecchie.
+
+**La stessa posizione in più città è una riga sola.** La città mostrata è quella preferita
+(Impostazioni, altrimenti CV); senza preferenza vince la RAL dichiarata più alta; le altre
+sedi stanno in `job.other_cities`. Titolo diverso *e* città diversa non si uniscono mai: i
+500 caratteri di Adzuna sono spesso la presentazione dell'azienda, e un annuncio .NET di
+Torino si era preso React e Java di Milano.
+
+**Un annuncio vive 30 giorni dalla prima volta visto** (`ingest.expire`). Poi perde testi ed
+embedding, ma la riga resta con `is_active = false`: cancellarla farebbe tornare domani come
+nuovo un annuncio ancora online, con un'altra chiamata LLM. Chi ha una candidatura, anche solo
+con il CV generato, non scade.
+
+**Lo scaduto si riconosce dall'id esterno, non dal titolo** (`ingest.without_expired`). La
+prima versione confrontava azienda e titolo: "Java Developer" scaduto a Torino nascondeva lo
+stesso titolo appena uscito a Milano, e un'agenzia che pubblica quel titolo tutto l'anno per
+clienti diversi restava muta per sempre. L'id blocca senza limite di tempo, altrimenti un PC
+spento un mese farebbe tornare nuovo tutto l'arretrato. Lo stesso testo con un altro id blocca
+solo se l'annuncio scaduto è stato visto negli ultimi 30 giorni: oltre, è una posizione riaperta.
+
+**Se la posizione si apre in una sede migliore, la riga riparte da capo** (`ingest._restart`):
+testo, RAL, link, mese e voto sono quelli della sede nuova. Cambiare solo la città lasciava la
+RAL di Torino accanto a Milano, e nascosto un annuncio di Milano solo perché quello di Torino
+era stato scartato. Con una candidatura già avviata la sede nuova diventa una riga a sé. Da una
+sede peggiore si impara soltanto che esiste.
+
+**Una città che manca non è una città uguale** (`dedup.same_site`). "Remote, Italy" unito a un
+posto in sede a Torino ne prendeva il link, e "Lombardia" diventava Torino e veniva scartata.
+Con una città sola decide il testo.
+
+**Stesso titolo, testo intero diverso: due annunci** (`dedup.other_text`). Uniti, il secondo
+spariva alla scadenza del primo. La soglia viene dai dati: lo stesso annuncio ripreso da due
+fonti differisce fino a 24 bit di SimHash su 64, due testi indipendenti ne hanno una trentina.
+Non vale per gli estratti di Adzuna, che pescano ogni volta un pezzo diverso dello stesso
+testo: due clienti della stessa agenzia, visti solo come estratto, restano uniti.
+
+**Ogni riga va a un gruppo solo per run** (`ingest._assign`). Le righe vecchie che tenevano
+insieme due annunci diversi venivano riscritte a turno, candidature comprese.
+
+**Il confronto con l'arretrato avviene in memoria** (`ingest.find_known`), su righe senza
+testi: la versione con una query per annuncio ne faceva tre per ciascuno.
+
+**JSearch: quattro chiamate in Italia e due all'estero**, con le parole che ruotano ogni
+giorno. Prima i cicli annidati ne davano due all'Italia, e le parole italiane non venivano mai
+cercate. Tre delle quattro italiane puntano alla città, con la città accodata alla parola:
+"in Milano, Italy" non trova niente, "milano" dieci su dieci. Adzuna cerca anche con
+`where=Milano`. Jooble no: in qualunque forma scritta in italiano capisce Milano, Texas.
+
+**I testi troncati restano troncati.** Né Adzuna né Jooble offrono il testo intero, e i
+termini di entrambi vietano di andarlo a prendere con un programma dalla pagina di
+destinazione: per Adzuna il rischio è la revoca della chiave. La dashboard scrive «testo
+parziale» accanto al punteggio. Se il testo intero arriva da un'altra fonte, l'annuncio torna
+in coda per una nuova valutazione.
+
+**Un guasto parziale si vede.** Una board caduta o un paese che risponde 503 non fermano più
+il resto della fonte e mettono la run in stato `partial`, con il motivo.
+
 ## 12. Rischi noti e mitigazioni
 
 | Rischio | Mitigazione |

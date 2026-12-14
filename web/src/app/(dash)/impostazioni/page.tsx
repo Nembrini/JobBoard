@@ -1,8 +1,10 @@
+import { MatchingCityForm } from "@/components/settings/matching-city-form";
 import { NotificationsForm } from "@/components/settings/notifications-form";
 import { SchedulerTasksForm } from "@/components/settings/scheduler-tasks-form";
 import { TrackingForm } from "@/components/settings/tracking-form";
 import { SiteHeader } from "@/components/site-header";
 import { requireSession } from "@/lib/dal";
+import { getMatchingCity } from "@/lib/matching-settings";
 import { getNotificationSettings } from "@/lib/notifications";
 import { getSchedulerTasksSettings } from "@/lib/scheduler-settings";
 import { getTrackingSettings } from "@/lib/tracking-settings";
@@ -19,10 +21,11 @@ export const metadata = { title: "Impostazioni" };
  */
 export default async function ImpostazioniPage() {
   await requireSession();
-  const [attivitaPianificate, notifiche, tracciamento] = await Promise.all([
+  const [attivitaPianificate, notifiche, tracciamento, citta] = await Promise.all([
     getSchedulerTasksSettings(),
     getNotificationSettings(),
     getTrackingSettings(),
+    getMatchingCity(),
   ]);
 
   return (
@@ -40,6 +43,7 @@ export default async function ImpostazioniPage() {
         <SchedulerTasksForm iniziale={attivitaPianificate} />
         <NotificationsForm iniziale={notifiche} />
         <TrackingForm iniziale={tracciamento} />
+        <MatchingCityForm iniziale={citta.valori} daCv={citta.daCv} />
       </main>
     </>
   );

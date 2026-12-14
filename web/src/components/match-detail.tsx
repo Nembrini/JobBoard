@@ -10,6 +10,7 @@ import {
   SENIORITY_LABEL,
   formatDate,
   formatLocation,
+  formatOtherCities,
   formatSalary,
   isAutoApplicable,
 } from "@/lib/format";
@@ -67,6 +68,11 @@ export async function MatchDetail({
         <dl className="text-muted-foreground flex flex-wrap items-center gap-x-4 gap-y-2 text-sm">
           <WorkModeBadge mode={m.workMode} />
           <Fatto etichetta="Luogo">{formatLocation(m)}</Fatto>
+          {m.otherCities.length > 0 ? (
+            <Fatto etichetta="Stessa posizione">
+              {formatOtherCities(m.otherCities, m.otherCities.length)}
+            </Fatto>
+          ) : null}
           <Fatto etichetta="Contratto" omettiSe="n.d.">
             {CONTRACT_LABEL[m.contractType] ?? m.contractType}
           </Fatto>
@@ -83,6 +89,18 @@ export async function MatchDetail({
             <SourceList sources={m.sources ?? []} atsType={m.atsType} />
           </Fatto>
         </dl>
+
+        {!m.isActive ? (
+          <p className="bg-muted/40 rounded-xl p-4 text-sm leading-relaxed">
+            Questo annuncio è scaduto: l&apos;abbiamo visto la prima volta più di un mese fa e il
+            testo è stato cancellato. Potrebbe essere ancora online: controlla dal link.
+          </p>
+        ) : m.partialText ? (
+          <p className="text-muted-foreground text-sm leading-relaxed">
+            Testo parziale: la fonte pubblica solo un estratto, e il punteggio si basa su quello.
+            Apri l&apos;annuncio per leggerlo per intero.
+          </p>
+        ) : null}
 
         <div>
           <a
@@ -194,16 +212,21 @@ export async function MatchDetail({
           hanno convinto. Dentro Suspense perche' fra le sue letture c'e' una
           chiamata di rete a Supabase per l'URL firmato, e il dettaglio
           dell'annuncio non deve aspettarla. */}
-      <Suspense fallback={<p className="text-muted-foreground text-sm">CV su misura …</p>}>
-        <CvSection matchId={matchId} />
-      </Suspense>
+      {/* Scaduto = senza testo: un CV su misura non avrebbe niente a cui adattarsi. */}
+      {m.isActive ? (
+        <Suspense fallback={<p className="text-muted-foreground text-sm">CV su misura …</p>}>
+          <CvSection matchId={matchId} />
+        </Suspense>
+      ) : null}
 
-      <section>
-        <h2 className="text-muted-foreground mb-3 text-xs font-medium tracking-[0.06em] uppercase">
-          Annuncio completo {m.lang ? `(${m.lang})` : ""}
-        </h2>
-        <div className="text-sm leading-relaxed whitespace-pre-wrap">{m.description}</div>
-      </section>
+      {m.isActive ? (
+        <section>
+          <h2 className="text-muted-foreground mb-3 text-xs font-medium tracking-[0.06em] uppercase">
+            Annuncio completo {m.lang ? `(${m.lang})` : ""}
+          </h2>
+          <div className="text-sm leading-relaxed whitespace-pre-wrap">{m.description}</div>
+        </section>
+      ) : null}
     </article>
   );
 }

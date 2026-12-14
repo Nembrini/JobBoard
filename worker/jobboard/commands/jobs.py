@@ -95,7 +95,7 @@ def ingest_command(
         else:
             console.print(
                 f"[green]salvati:[/] {report.persisted_new} nuovi, "
-                f"{report.persisted_updated} aggiornati"
+                f"{report.persisted_updated} aggiornati, {report.expired} scaduti"
             )
 
         if report.status is RunStatus.FAILED:

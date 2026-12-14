@@ -47,6 +47,8 @@ export type MatchListItem = {
   title: string;
   company: string;
   city: string | null;
+  otherCities: string[];
+  partialText: boolean;
   country: string | null;
   workMode: WorkMode;
   contractType: string;
@@ -170,6 +172,10 @@ export async function listMatches(filters: MatchFilters): Promise<MatchPage> {
         title: job.title,
         company: job.company,
         city: job.city,
+        otherCities: job.otherCities,
+        // Adzuna e Jooble troncano: il punteggio si basa su un estratto.
+        // Calcolato in SQL per non portare il testo intero nella tabella.
+        partialText: sql<boolean>`char_length(coalesce(${job.descriptionClean}, '')) <= 520`,
         country: job.country,
         workMode: job.workMode,
         contractType: job.contractType,
@@ -224,6 +230,9 @@ export async function getMatchDetail(matchId: number) {
       title: job.title,
       company: job.company,
       city: job.city,
+      otherCities: job.otherCities,
+      isActive: job.isActive,
+      partialText: sql<boolean>`char_length(coalesce(${job.descriptionClean}, '')) <= 520`,
       region: job.region,
       country: job.country,
       workMode: job.workMode,
@@ -287,7 +296,7 @@ export async function getFilterOptions() {
       .selectDistinct({ country: job.country })
       .from(match)
       .innerJoin(job, eq(job.id, match.jobId))
-      .where(and(isNotNull(job.country), isNotNull(match.score)))
+      .where(and(isNotNull(job.country), isNotNull(match.score), eq(job.isActive, true)))
       .orderBy(asc(job.country)),
     getDb()
       .selectDistinct({ adapter: source.adapter, displayName: source.displayName })
@@ -320,7 +329,10 @@ export async function getCounters() {
   const rows = await getDb()
     .select({ status: match.status, n: count() })
     .from(match)
-    .where(and(gte(match.reachedStage, 1), isNotNull(match.score)))
+    .innerJoin(job, eq(job.id, match.jobId))
+    // Stessi criteri della tabella (whereFor), perché i numeri tornino. Le
+    // candidature fanno eccezione: gli annunci con candidatura non scadono mai.
+    .where(and(gte(match.reachedStage, 1), isNotNull(match.score), sql`(${job.isActive} or ${match.status} = 'applied')`))
     .groupBy(match.status);
 
   const per = Object.fromEntries(rows.map((r) => [r.status, r.n])) as Record<MatchStatus, number>;

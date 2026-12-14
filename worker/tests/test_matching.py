@@ -276,7 +276,7 @@ def test_market_filter_alone_lets_authorized_countries_through() -> None:
 
 def test_a_declared_city_different_from_home_is_rejected() -> None:
     criteri = MatchCriteria(home_city="Milano")
-    assert _reasons([make_job(city="Roma")], criteri) == ["città"]
+    assert _reasons([make_job(city="Roma", location_raw="Roma")], criteri) == ["città"]
 
 
 def test_the_home_city_itself_is_never_rejected() -> None:

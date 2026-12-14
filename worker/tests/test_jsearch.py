@@ -15,9 +15,18 @@ from __future__ import annotations
 
 import datetime as dt
 
+import httpx
 import pytest
 
-from jobboard.sources.jsearch import _da_relativa, _location, _to_raw_job
+from jobboard.config import Settings
+from jobboard.sources.base import HttpClient, SearchQuery
+from jobboard.sources.jsearch import (
+    JSearchAdapter,
+    _da_relativa,
+    _location,
+    _to_raw_job,
+    ricerche_del_giorno,
+)
 
 #: Un annuncio come lo restituisce davvero la v5. Notare i campi a ``None``:
 #: non sono una semplificazione del test, sono il caso normale.
@@ -191,3 +200,116 @@ def test_un_id_troppo_lungo_diventa_il_suo_hash() -> None:
     assert len(job.external_id) <= 300
     # stabile: lo stesso id di partenza da' sempre lo stesso hash
     assert _to_raw_job(lungo, "it").external_id == job.external_id
+
+
+# --- budget: le ricerche del giorno -------------------------------------------
+
+PAROLE = (
+    "software developer",
+    "fullstack developer",
+    "backend developer",
+    "sviluppatore software",
+    "sviluppatore full stack",
+    "sviluppatore backend",
+)
+PAESI = ("it", "de", "nl", "es")
+OGGI = dt.date(2026, 12, 14)
+
+
+def _giorni(quanti: int, budget: int = 6) -> list[tuple[str, str, str | None]]:
+    return [
+        ricerca
+        for n in range(quanti)
+        for ricerca in ricerche_del_giorno(
+            PAROLE, PAESI, budget, OGGI + dt.timedelta(days=n), "Milano"
+        )
+    ]
+
+
+def test_quattro_ricerche_in_italia_e_due_all_estero() -> None:
+    """I due cicli annidati davano all'Italia 2 chiamate su 6."""
+    oggi = _giorni(1)
+    assert [(paese == "it", citta) for _, paese, citta in oggi] == [
+        (True, "Milano"),
+        (True, "Milano"),
+        (True, "Milano"),
+        (True, None),
+        (False, None),
+        (False, None),
+    ]
+    assert len(set(oggi)) == 6
+
+
+def test_in_pochi_giorni_girano_tutte_le_parole_e_tutti_i_paesi() -> None:
+    """Le parole italiane non erano **mai** state cercate."""
+    tre_giorni = _giorni(3)
+    assert {p for p, paese, _ in tre_giorni if paese == "it"} == set(PAROLE)
+    assert {paese for _, paese, _ in tre_giorni} == set(PAESI)
+    # La ricerca nazionale trova i remoti: anche li' devono passare tutte le parole.
+    assert {p for p, paese, c in _giorni(6) if paese == "it" and c is None} == set(PAROLE)
+
+
+def test_all_estero_ogni_parola_inglese_passa_in_ogni_paese() -> None:
+    """ "sviluppatore software in germany" brucerebbe un credito su tre al mese."""
+    estero = {(p, paese) for p, paese, _ in _giorni(9) if paese != "it"}
+    assert estero == {(p, paese) for p in PAROLE[:3] for paese in PAESI[1:]}
+
+
+@pytest.mark.parametrize(
+    ("paesi", "budget", "italia", "estero"),
+    [
+        (PAESI, 3, 2, 1),
+        (PAESI, 9, 6, 3),
+        (PAESI, 1, 1, 0),
+        (PAESI, 0, 0, 0),
+        (("IT",), 6, 6, 0),
+        (("de", "nl", "es"), 6, 0, 6),
+    ],
+)
+def test_la_proporzione_vale_per_ogni_budget(
+    paesi: tuple[str, ...], budget: int, italia: int, estero: int
+) -> None:
+    piano = ricerche_del_giorno(PAROLE, paesi, budget, OGGI, "Milano")
+    assert sum(paese == "it" for _, paese, _ in piano) == italia
+    assert sum(paese != "it" for _, paese, _ in piano) == estero
+
+
+def test_con_poche_parole_nessuna_ricerca_si_ripete() -> None:
+    piano = ricerche_del_giorno(("software developer",), PAESI, 6, OGGI, "Milano")
+    assert len(piano) == len(set(piano)) == 4
+
+
+def test_senza_citta_le_ricerche_italiane_sono_nazionali() -> None:
+    piano = ricerche_del_giorno(PAROLE, ("it",), 4, OGGI, None)
+    assert [citta for _, _, citta in piano] == [None] * 4
+
+
+def _interroga(query: SearchQuery, stati: list[int] | None = None) -> list[httpx.QueryParams]:
+    """Le richieste partite davvero, con il client vero e la rete finta."""
+    partite: list[httpx.QueryParams] = []
+    coda = list(stati or [])
+
+    def risponde(request: httpx.Request) -> httpx.Response:
+        partite.append(request.url.params)
+        return httpx.Response(coda.pop(0) if coda else 200, json={"data": {"jobs": []}})
+
+    settings = Settings(_env_file=None, rapidapi_key="finta")  # type: ignore[call-arg]
+    http = HttpClient(rate_limit_per_min=1_000_000)
+    with httpx.Client(transport=httpx.MockTransport(risponde)) as finto:
+        http._client = finto
+        list(JSearchAdapter(settings).fetch(query, http))
+    return partite
+
+
+def test_la_ricerca_nomina_la_citta() -> None:
+    partite = _interroga(SearchQuery(PAROLE, PAESI, city="Milano"))
+    assert len(partite) == 6
+    assert all(p["query"].endswith(" Milano") for p in partite[:3])
+    assert partite[3]["query"].endswith(" in italy")
+    assert [p["country"] for p in partite[:4]] == ["it"] * 4
+    assert not any("work_from_home" in p for p in partite)
+
+
+def test_i_ritentativi_consumano_il_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    assert len(_interroga(SearchQuery(PAROLE, PAESI), [503, 503])) == 6

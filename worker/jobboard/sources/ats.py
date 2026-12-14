@@ -11,7 +11,7 @@ Sono le fonti con i dati migliori dell'intero sistema, per tre motivi:
 Il prezzo è che vanno seguite azienda per azienda: la configurazione di ogni
 adapter contiene l'elenco dei *board token*, cioè il nome dell'azienda nell'URL
 della sua pagina lavora-con-noi. Una board che sparisce non deve fermare le
-altre, quindi ogni token è isolato nel suo try.
+altre, quindi ogni token è isolato (vedi ``SourceAdapter.fetch_each``).
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ from __future__ import annotations
 import html
 import logging
 from abc import abstractmethod
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from typing import Any, ClassVar
 
 from ..models.enums import AtsType
@@ -37,6 +37,31 @@ from .base import (
 
 log = logging.getLogger(__name__)
 
+#: Lunghezza della colonna ``job.location_raw``.
+_MAX_LOCATION = 400
+
+
+def join_locations(sedi: Iterable[object]) -> str | None:
+    """Tutte le sedi in una stringa, separate da "; ", la principale per prima.
+
+    Tenere solo la principale faceva sparire Milano da ogni annuncio di un'azienda
+    con la sede a Londra. Una sede che non entra nella colonna si salta intera:
+    tagliata a meta' diventerebbe un luogo che non esiste.
+    """
+    uniche: dict[str, str] = {}
+    for sede in sedi:
+        # Greenhouse elenca gia' piu' sedi in un campo solo, con lo stesso separatore.
+        for pezzo in str(sede or "").split(";"):
+            if luogo := pezzo.strip():
+                uniche.setdefault(luogo.lower(), luogo)
+
+    testo = ""
+    for luogo in uniche.values():
+        nuovo = f"{testo}; {luogo}" if testo else luogo
+        if len(nuovo) <= _MAX_LOCATION:
+            testo = nuovo
+    return testo or None
+
 
 class AtsBoardAdapter(SourceAdapter):
     """Base comune ai quattro ATS. Cambia l'endpoint, non la struttura."""
@@ -51,15 +76,11 @@ class AtsBoardAdapter(SourceAdapter):
             return
 
         wanted = tuple(k.lower() for k in query.keywords)
-        for token in tokens:
-            try:
-                for job in self.fetch_board(token, http):
-                    if title_matches(job.title, wanted):
-                        yield job
-            except SourceError as exc:
-                # Un'azienda che chiude la board o cambia nome non deve far
-                # fallire la run: le altre board hanno ancora annunci validi.
-                log.warning("%s/%s non raggiungibile: %s", self.slug, token, exc)
+        # Un'azienda che chiude la board o cambia nome non deve far fallire la
+        # run: le altre board hanno ancora annunci validi.
+        for job in self.fetch_each((token, self.fetch_board(token, http)) for token in tokens):
+            if title_matches(job.title, wanted):
+                yield job
 
     @abstractmethod
     def fetch_board(self, token: str, http: HttpClient) -> Iterator[RawJob]:
@@ -105,7 +126,10 @@ class GreenhouseAdapter(AtsBoardAdapter):
                 # Greenhouse restituisce l'HTML con le entità codificate: senza
                 # unescape la descrizione è un muro di &lt;p&gt;.
                 description=html.unescape(str(entry.get("content") or "")),
-                location=(entry.get("location") or {}).get("name"),
+                # Non si aggiungono gli ``offices``: sono un'etichetta interna, non
+                # un luogo di lavoro. Databricks tiene un posto "Milan, Italy" sotto
+                # l'ufficio "Remote - France". Le sedi multiple stanno gia' qui.
+                location=join_locations([(entry.get("location") or {}).get("name")]),
                 posted_at=parse_iso(entry.get("first_published") or entry.get("updated_at")),
                 apply_url=str(absolute_url),
                 ats_type=self.ats_type,
@@ -125,9 +149,15 @@ class LeverAdapter(AtsBoardAdapter):
     ats_type = AtsType.LEVER
 
     def fetch_board(self, token: str, http: HttpClient) -> Iterator[RawJob]:
-        payload = http.get_json(
-            f"https://api.lever.co/v0/postings/{token}", params={"mode": "json"}
-        )
+        percorso = f"/v0/postings/{token}"
+        try:
+            payload = http.get_json(f"https://api.lever.co{percorso}", params={"mode": "json"})
+        except SourceError as exc:
+            # I clienti europei stanno su un altro server, e quello principale
+            # risponde 404 come se la board non esistesse (verificato su "prima").
+            if "HTTP 404" not in str(exc):
+                raise
+            payload = http.get_json(f"https://api.eu.lever.co{percorso}", params={"mode": "json"})
         if not isinstance(payload, list):
             raise SourceError(f"lever/{token}: risposta inattesa")
 
@@ -139,6 +169,12 @@ class LeverAdapter(AtsBoardAdapter):
                 continue
 
             categories = entry.get("categories") or {}
+            location = join_locations(
+                [categories.get("location"), *(categories.get("allLocations") or [])]
+            )
+            # ``country`` e' quello della sede principale, e delle altre Lever dà solo
+            # il nome: con piu' sedi dichiararlo metterebbe Milano in Spagna.
+            country = None if ";" in (location or "") else str(entry.get("country") or "")
             yield RawJob(
                 source=self.slug,
                 external_id=f"{token}:{job_id}",
@@ -146,9 +182,9 @@ class LeverAdapter(AtsBoardAdapter):
                 company=self.company_name(token),
                 url=str(hosted),
                 description=_lever_description(entry),
-                location=categories.get("location"),
-                country=str(entry.get("country") or "").upper()[:2] or None,
-                is_remote=_lever_remote(entry),
+                location=location,
+                country=(country or "").upper()[:2] or None,
+                is_remote=_declared_remote(entry),
                 posted_at=from_epoch_ms(entry.get("createdAt")),
                 contract_hint=categories.get("commitment"),
                 apply_url=str(entry.get("applyUrl") or hosted),
@@ -175,7 +211,7 @@ def _lever_description(entry: dict[str, Any]) -> str:
     return "\n".join(p for p in parti if p.strip())
 
 
-def _lever_remote(entry: dict[str, Any]) -> bool | None:
+def _declared_remote(entry: dict[str, Any]) -> bool | None:
     workplace = str(entry.get("workplaceType") or "").lower()
     if not workplace:
         return None
@@ -216,8 +252,19 @@ class AshbyAdapter(AtsBoardAdapter):
                 description=str(
                     entry.get("descriptionHtml") or entry.get("descriptionPlain") or ""
                 ),
-                location=entry.get("location"),
-                is_remote=entry.get("isRemote") if entry.get("isRemote") is not None else None,
+                location=join_locations(
+                    [
+                        entry.get("location"),
+                        *(s.get("location") for s in entry.get("secondaryLocations") or []),
+                    ]
+                ),
+                # ``isRemote`` è vero anche per gli ibridi (tutti e 58 gli annunci
+                # di Satispay a Milano): vale solo se manca ``workplaceType``.
+                is_remote=(
+                    entry.get("isRemote")
+                    if entry.get("workplaceType") is None
+                    else _declared_remote(entry)
+                ),
                 posted_at=parse_iso(entry.get("publishedAt")),
                 # Stringa gia' formattata, es. "$211.4K - $290.6K - Offers Equity":
                 # la interpreta il parser della retribuzione.
@@ -253,7 +300,9 @@ class WorkableAdapter(AtsBoardAdapter):
                 continue
 
             locations = entry.get("locations") or []
-            country_code = locations[0].get("countryCode") if locations else None
+            # Con sedi in paesi diversi non se ne dichiara nessuno: il primo
+            # varrebbe anche per le altre.
+            country_codes = {str(s.get("countryCode") or "").upper()[:2] for s in locations}
 
             yield RawJob(
                 source=self.slug,
@@ -262,9 +311,11 @@ class WorkableAdapter(AtsBoardAdapter):
                 company=company,
                 url=str(job_url),
                 description=_workable_description(entry),
-                location=", ".join(str(p) for p in (entry.get("city"), entry.get("country")) if p)
-                or None,
-                country=str(country_code).upper()[:2] if country_code else None,
+                location=join_locations(
+                    ", ".join(str(p) for p in (sede.get("city"), sede.get("country")) if p)
+                    for sede in (entry, *locations)
+                ),
+                country=(country_codes.pop() or None) if len(country_codes) == 1 else None,
                 is_remote=bool(entry["telecommuting"]) if "telecommuting" in entry else None,
                 posted_at=parse_iso(entry.get("published_on") or entry.get("created_at")),
                 contract_hint=entry.get("employment_type"),

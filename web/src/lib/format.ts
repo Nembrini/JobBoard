@@ -48,6 +48,13 @@ export function formatLocation(row: { city: string | null; country: string | nul
   return [row.city, row.country].filter(Boolean).join(", ") || "—";
 }
 
+/** "anche a Torino, Roma": le altre città della stessa posizione. */
+export function formatOtherCities(citta: string[], max = 2): string {
+  return citta.length > max
+    ? `anche a ${citta.slice(0, max).join(", ")} e altre ${citta.length - max}`
+    : `anche a ${citta.join(", ")}`;
+}
+
 export const WORK_MODE_LABEL: Record<WorkMode, string> = {
   remote: "Remoto",
   hybrid: "Ibrido",

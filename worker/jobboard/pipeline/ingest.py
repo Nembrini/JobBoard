@@ -13,25 +13,44 @@ import datetime as dt
 import logging
 import time
 import uuid
-from collections.abc import Sequence
+from collections import Counter
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy import ColumnElement, delete, exists, func, or_, select, update
+from sqlalchemy.orm import Session, defer
 
 from ..config import Settings, get_settings
-from ..models import Job, JobSourceLink, Run, Setting, Source
+from ..models import (
+    Application,
+    Job,
+    JobRequirements,
+    JobSourceLink,
+    Match,
+    Run,
+    Setting,
+    Source,
+)
 from ..models.base import utcnow
-from ..models.enums import AtsType, ContractType, RunStatus, Seniority, WorkMode
+from ..models.enums import AtsType, ContractType, MatchStatus, RunStatus, Seniority, WorkMode
 from ..schemas import MasterProfile
 from ..sources import SearchQuery, SourceError, all_adapter_classes, get_adapter_class
 from . import dedup
-from .dedup import JobGroup
-from .normalize import NormalizedJob, job_family, normalize
+from .criteria import load_criteria
+from .dedup import JobGroup, Known, Listing
+from .normalize import NormalizedJob, canonical_key, job_family, normalize, split_location
+from .places import city_key, in_home_area
 from .progress import Progress, avanza, fascia
-from .text import to_signed_64
+from .text import from_signed_64, to_signed_64
 
 log = logging.getLogger(__name__)
+
+#: Giorni di vita di un annuncio, dalla prima volta visto (scelta di Filippo).
+JOB_LIFETIME = dt.timedelta(days=30)
+
+#: Fin qui una descrizione è l'estratto di un aggregatore, non il testo intero:
+#: Adzuna taglia a 500 caratteri, Jooble prima. La dashboard usa la stessa soglia.
+EXCERPT_MAX_CHARS = 520
 
 #: Chiave della riga ``settings`` che contiene i parametri di ricerca.
 SEARCH_SETTING_KEY = "search"
@@ -64,13 +83,16 @@ class IngestReport:
     groups: list[JobGroup] = field(default_factory=list)
     persisted_new: int = 0
     persisted_updated: int = 0
+    #: Annunci arrivati alla fine del mese in questa run.
+    expired: int = 0
     dry_run: bool = True
 
     @property
     def status(self) -> RunStatus:
         falliti = [o for o in self.outcomes if o.status is RunStatus.FAILED]
         if not falliti:
-            return RunStatus.OK
+            parziali = any(o.status is RunStatus.PARTIAL for o in self.outcomes)
+            return RunStatus.PARTIAL if parziali else RunStatus.OK
         return RunStatus.FAILED if len(falliti) == len(self.outcomes) else RunStatus.PARTIAL
 
     @property
@@ -150,6 +172,7 @@ def build_query(
         max_results_per_keyword=limit or _as_int(valori.get("max_results_per_keyword"), 50),
         posted_within_days=_as_int(valori.get("posted_within_days"), 21),
         remote_only=bool(valori.get("remote_only") or False),
+        city=load_criteria(session).home_city,
     )
 
 
@@ -243,6 +266,7 @@ def collect(
         )
         inizio = time.perf_counter()
         esito = SourceOutcome(slug=source.adapter, status=RunStatus.OK)
+        http = None
         try:
             adapter = get_adapter_class(source.adapter)(
                 settings, source.config, rate_limit_per_min=source.rate_limit_per_min
@@ -254,12 +278,16 @@ def collect(
                 for grezzo in adapter.fetch(query, http):
                     raccolti.append(normalize(grezzo))
                     esito.fetched += 1
-                esito.api_calls = http.calls
+            if adapter.warnings:
+                esito.status = RunStatus.PARTIAL
+                esito.error = "; ".join(adapter.warnings)
         except Exception as exc:
             esito.status = RunStatus.FAILED
             esito.error = f"{type(exc).__name__}: {exc}"
             log.warning("fonte %s fallita: %s", source.adapter, esito.error)
 
+        # Fuori dal try: una fonte caduta a metà le chiamate le ha spese comunque.
+        esito.api_calls = http.calls if http else 0
         esito.elapsed = time.perf_counter() - inizio
         esiti.append(esito)
         log.info(
@@ -276,98 +304,439 @@ def collect(
 # --- persistenza --------------------------------------------------------------
 
 
+def _load_known(session: Session, jobs: Iterable[NormalizedJob], linked: set[int]) -> list[Known]:
+    """Gli annunci già noti di questo lotto: stessa azienda, oppure stesso id.
+
+    L'id serve quando la fonte corregge il nome dell'azienda: cercando solo
+    quello nuovo, la riga vecchia non si trova e l'annuncio diventa un doppione.
+    """
+    righe = session.execute(
+        select(
+            Job.id,
+            Job.canonical_key,
+            Job.company_normalized,
+            Job.city,
+            Job.country,
+            Job.location_raw,
+            Job.work_mode,
+            func.coalesce(Job.salary_eur_year_max, Job.salary_eur_year_min, 0).label("ral"),
+            Job.simhash,
+            Job.content_hash,
+            func.length(Job.description_clean).label("chars"),
+            Job.is_active,
+            Job.first_seen_at,
+            Job.last_seen_at,
+        )
+        .where(
+            or_(
+                Job.company_normalized.in_({j.company_normalized for j in jobs}),
+                Job.id.in_(linked),
+            )
+        )
+        .order_by(Job.last_seen_at.desc())
+    )
+    return [
+        Known(
+            **{
+                **r._mapping,
+                "city": split_location(r.city, r.country)[0],
+                "simhash": from_signed_64(r.simhash or 0),
+            }
+        )
+        for r in righe
+    ]
+
+
+def _load_links(
+    session: Session, jobs: Iterable[NormalizedJob], per_slug: dict[str, Source]
+) -> dict[tuple[int, str], JobSourceLink]:
+    """I link già salvati degli annunci di questo lotto, per (fonte, id esterno)."""
+    ids = list({j.external_id for j in jobs})
+    link: dict[tuple[int, str], JobSourceLink] = {}
+    for inizio in range(0, len(ids), 1000):
+        for riga in session.scalars(
+            select(JobSourceLink)
+            .where(
+                JobSourceLink.external_id.in_(ids[inizio : inizio + 1000]),
+                JobSourceLink.source_id.in_([s.id for s in per_slug.values()]),
+            )
+            .options(defer(JobSourceLink.raw))
+        ):
+            link[(riga.source_id, riga.external_id)] = riga
+    return link
+
+
+def without_expired(
+    session: Session,
+    jobs: Sequence[NormalizedJob],
+    sources: Sequence[Source],
+    home_city: str | None = None,
+) -> list[NormalizedJob]:
+    """Toglie dal lotto gli annunci già scaduti.
+
+    Va fatto **prima** di raggruppare: "Java Developer" a Torino scaduto e lo
+    stesso titolo appena uscito a Milano diventerebbero un gruppo solo, e la
+    scadenza del primo nasconderebbe il secondo.
+
+    L'id vale per sempre: un PC rimasto spento un mese non deve far tornare nuovo
+    l'intero arretrato. Lo stesso testo nella stessa sede, arrivato con un altro
+    id, vale solo entro un mese: dopo, è una posizione riaperta.
+    """
+    per_slug = {s.adapter: s for s in sources}
+    adesso = utcnow()
+    link = _load_links(session, jobs, per_slug)
+    scaduti = {
+        k.id: k
+        for k in _load_known(session, jobs, {riga.job_id for riga in link.values()})
+        if not k.is_active
+    }
+    per_titolo: dict[str, list[Known]] = {}
+    for k in scaduti.values():
+        if adesso - k.last_seen_at < JOB_LIFETIME:
+            per_titolo.setdefault(dedup.title_key(k), []).append(k)
+
+    tenuti: list[NormalizedJob] = []
+    visti: set[int] = set()
+    for job in jobs:
+        source = per_slug.get(job.source)
+        riga = link.get((source.id, job.external_id)) if source else None
+        if riga is not None:
+            scaduto = scaduti.get(riga.job_id)
+        else:
+            sede = dedup.merge([job], home_city)
+            scaduto = next(
+                (
+                    k
+                    for k in per_titolo.get(dedup.title_key(job), ())
+                    if dedup.same_site(k, sede) and dedup.same_text(k, sede)
+                ),
+                None,
+            )
+        if scaduto is None:
+            tenuti.append(job)
+            continue
+        visti.add(scaduto.id)
+        if riga is None and source is not None:
+            # Si ricorda anche questo id, senza testo: da domani basta lui.
+            nuova = JobSourceLink(
+                job_id=scaduto.id,
+                source_id=source.id,
+                external_id=job.external_id,
+                url=job.url,
+                fetched_at=adesso,
+                publisher=job.publisher,
+            )
+            link[(source.id, job.external_id)] = nuova
+            session.add(nuova)
+    if visti:
+        session.execute(update(Job).where(Job.id.in_(visti)).values(last_seen_at=adesso))
+    return tenuti
+
+
 def persist(
-    session: Session, groups: Sequence[JobGroup], sources: Sequence[Source]
-) -> tuple[int, int]:
-    """Scrive i gruppi sul database. Ritorna (nuovi, aggiornati)."""
+    session: Session,
+    groups: Sequence[JobGroup],
+    sources: Sequence[Source],
+    home_city: str | None = None,
+) -> tuple[Counter[str], int, int]:
+    """Scrive i gruppi sul database. Ritorna (nuovi per fonte, nuovi, aggiornati)."""
     per_slug = {s.adapter: s for s in sources}
     adesso = utcnow()
     nuovi = aggiornati = 0
+    per_fonte: Counter[str] = Counter()
 
-    for gruppo in groups:
-        esistente = _find_existing(session, gruppo.canonical)
-        if esistente is None:
-            job = _insert(session, gruppo.canonical, adesso)
+    link = _load_links(session, (v for g in groups for v in g.variants), per_slug)
+    collegati = [
+        {
+            riga.job_id
+            for v in g.variants
+            if (source := per_slug.get(v.source)) and (riga := link.get((source.id, v.external_id)))
+        }
+        for g in groups
+    ]
+    noti = _load_known(session, [g.canonical for g in groups], set().union(*collegati))
+    trovati = _assign(groups, collegati, noti, adesso, home_city)
+
+    # Le righe da aggiornare si leggono a blocchi: una query per annuncio, con il
+    # database in un altro paese, sono minuti di sola attesa di rete.
+    righe: dict[int, Job] = {}
+    da_leggere = sorted(k.id for k in trovati.values())
+    for inizio in range(0, len(da_leggere), 500):
+        blocco = select(Job).where(Job.id.in_(da_leggere[inizio : inizio + 500]))
+        righe.update((j.id, j) for j in session.scalars(blocco.options(defer(Job.embedding))))
+
+    for i, gruppo in enumerate(groups):
+        nuovo = gruppo.canonical
+        noto = trovati.get(i)
+        altra_sede = migliore = False
+        if noto is not None:
+            altra_sede = _is_other_site(noto, nuovo, noto.id in collegati[i])
+            migliore = altra_sede and _site_rank(nuovo, home_city) > _site_rank(noto, home_city)
+
+        if noto is None or (migliore and _has_application(session, noto.id)):
+            # Su una sede per cui ci si è già candidati non si riscrive niente:
+            # la sede migliore diventa un annuncio a sé.
+            job = Job()
+            _write_all(job, nuovo, adesso)
+            session.add(job)
+            session.flush()  # serve job.id per i link
             nuovi += 1
+            per_fonte.update(gruppo.sources)
         else:
-            job = _refresh(esistente, gruppo.canonical, adesso)
+            job = righe[noto.id]
             aggiornati += 1
+            if migliore:
+                _restart(session, job, nuovo, adesso)
+            elif altra_sede:
+                # Da un'altra sede si impara solo che esiste: link, RAL e
+                # modalità sono i suoi.
+                job.last_seen_at = adesso
+                _add_cities(job, {nuovo.city, *nuovo.other_cities})
+            elif dedup.title_key(noto) != dedup.title_key(nuovo) and _has_application(
+                session, noto.id
+            ):
+                # Il titolo è cambiato dopo la candidatura: resta scritto quello
+                # per cui ci si è candidati.
+                job.last_seen_at = adesso
+            else:
+                _refresh(job, nuovo, adesso)
+                if noto.chars <= EXCERPT_MAX_CHARS < len(job.description_clean):
+                    _reopen_for_scoring(session, job)
 
-        session.flush()  # serve job.id per i link
         for variante in gruppo.variants:
             if (source := per_slug.get(variante.source)) is not None:
-                _upsert_link(session, job, source, variante, adesso)
+                _upsert_link(session, link, job, source, variante, adesso)
 
     session.flush()
-    return nuovi, aggiornati
+    return per_fonte, nuovi, aggiornati
 
 
-def _find_existing(session: Session, job: NormalizedJob) -> Job | None:
-    """Cerca l'annuncio già presente: prima per chiave, poi per contenuto."""
-    per_chiave = session.scalars(
-        select(Job).where(Job.canonical_key == job.canonical_key).limit(1)
-    ).first()
-    if per_chiave is not None:
-        return per_chiave
+def _assign(
+    groups: Sequence[JobGroup],
+    linked: Sequence[set[int]],
+    known: Sequence[Known],
+    now: dt.datetime,
+    home_city: str | None,
+) -> dict[int, Known]:
+    """A ogni gruppo la sua riga, e ogni riga a un gruppo solo.
 
-    # Stessa azienda, titolo diverso: il confronto è sul SimHash. La ricerca è
-    # ristretta all'azienda perché due annunci di aziende diverse con testo
-    # simile sono due annunci, non uno.
-    if len(job.description_clean) < dedup._MIN_CHARS_FOR_SIMHASH:
-        return None
-    candidati = session.scalars(
-        select(Job)
-        .where(Job.company_normalized == job.company_normalized, Job.is_active.is_(True))
-        .limit(300)
-    ).all()
-    for candidato in candidati:
-        if candidato.simhash is None:
+    Alcune righe vecchie tengono insieme per errore due annunci diversi. Senza
+    l'esclusiva, i due gruppi la riscrivevano a turno a ogni run, e uno dei due
+    non si vedeva mai. Le prove più forti scelgono per prime.
+    """
+    per_azienda: dict[str, list[Known]] = {}
+    per_id = {k.id: k for k in known}
+    for k in known:
+        per_azienda.setdefault(k.company_normalized, []).append(k)
+
+    proposte: list[tuple[int, int, int, Known]] = []
+    for i, gruppo in enumerate(groups):
+        azienda = per_azienda.get(gruppo.canonical.company_normalized, [])
+        altre = [per_id[j] for j in linked[i] if j in per_id and per_id[j] not in azienda]
+        candidate = find_known(gruppo.canonical, [*azienda, *altre], linked[i], now, home_city)
+        proposte += [(prova, n, i, k) for n, (prova, k) in enumerate(candidate)]
+
+    trovati: dict[int, Known] = {}
+    prese: set[int] = set()
+    for _, _, i, k in sorted(proposte, key=lambda p: p[:3]):
+        if i not in trovati and k.id not in prese:
+            trovati[i] = k
+            prese.add(k.id)
+    return trovati
+
+
+def find_known(
+    job: NormalizedJob,
+    known: Iterable[Known],
+    linked_ids: set[int],
+    now: dt.datetime,
+    home_city: str | None,
+) -> list[tuple[int, Known]]:
+    """Le righe che possono essere questo annuncio, dalla prova più forte.
+
+    ``linked_ids`` sono le righe a cui puntano già gli id esterni del gruppo. Gli
+    scaduti li ha già tolti ``without_expired``.
+    """
+    ignota = dedup.role_key(job) is None
+    trovate: list[tuple[int, Known]] = []
+    for k in known:
+        if not k.is_active:
             continue
-        from .text import from_signed_64, hamming
-
-        if hamming(from_signed_64(candidato.simhash), job.simhash) <= dedup.MAX_HAMMING_DISTANCE:
-            return candidato
-    return None
-
-
-def _insert(session: Session, job: NormalizedJob, now: dt.datetime) -> Job:
-    riga = Job(
-        title=job.title,
-        company=job.company,
-        company_normalized=job.company_normalized,
-        canonical_key=job.canonical_key,
-        simhash=to_signed_64(job.simhash),
-        content_hash=job.content_hash,
-        location_raw=job.location_raw,
-        city=job.city,
-        region=job.region,
-        country=job.country,
-        work_mode=job.work_mode,
-        salary_is_stated=job.salary.is_stated,
-        salary_min=job.salary.min,
-        salary_max=job.salary.max,
-        salary_currency=job.salary.currency,
-        salary_period=job.salary.period,
-        salary_eur_year_min=job.salary.eur_year_min,
-        salary_eur_year_max=job.salary.eur_year_max,
-        contract_type=job.contract_type,
-        seniority=job.seniority,
-        job_family=job.job_family,
-        description_raw=job.description_raw,
-        description_clean=job.description_clean,
-        lang=job.lang,
-        url=job.url,
-        apply_url=job.apply_url,
-        ats_type=job.ats_type,
-        ats_board_token=job.ats_board_token,
-        ats_job_id=job.ats_job_id,
-        posted_at=job.posted_at,
-        first_seen_at=now,
-        last_seen_at=now,
-        is_active=True,
+        # Una candidatura non scade, ma non deve nemmeno nascondere la stessa
+        # posizione riaperta dall'azienda un anno dopo.
+        recente = now - k.first_seen_at < JOB_LIFETIME
+        stesso_titolo = dedup.title_key(k) == dedup.title_key(job)
+        stessa_citta = dedup.same_city(k.city, job.city)
+        if k.id in linked_ids and stesso_titolo and (stessa_citta or not ignota):
+            prova = 0
+        elif recente and stesso_titolo and not ignota and not dedup.other_text(k, job):
+            prova = 1
+        elif k.id in linked_ids and stessa_citta and not dedup.other_text(k, job):
+            prova = 2  # titolo o nome dell'azienda ritoccati
+        elif recente and not ignota and dedup.same_by_content(k, job):
+            prova = 3
+        elif recente and stesso_titolo and dedup.same_site(k, job) and dedup.same_text(k, job):
+            prova = 4  # senza azienda, solo il testo dice che è lo stesso
+        else:
+            continue
+        trovate.append((prova, k))
+    return sorted(
+        trovate,
+        key=lambda t: (
+            t[0],
+            t[1].canonical_key != job.canonical_key,
+            tuple(-x for x in _site_rank(t[1], home_city)),
+        ),
     )
-    session.add(riga)
-    return riga
+
+
+def _at_home(job: Listing, home_city: str | None) -> bool:
+    return bool(home_city) and in_home_area(
+        home_city or "", job.country, job.city, job.location_raw
+    )
+
+
+def _site_rank(job: Listing, home_city: str | None) -> tuple[int, int, int, int]:
+    """Quale sede mostrare, come ``dedup._chosen_site``.
+
+    La preferita, poi un remoto, poi chi non dichiara la città. La RAL decide solo
+    se non c'è una città preferita: con una preferenza, le altre sedi sono
+    comunque fuori zona.
+    """
+    ral = job.ral if isinstance(job, Known) else _stated_salary(job)
+    return (
+        _at_home(job, home_city),
+        job.work_mode is WorkMode.REMOTE,
+        bool(home_city) and not job.city,
+        0 if home_city else ral,
+    )
+
+
+def _stated_salary(job: NormalizedJob) -> int:
+    return job.salary.eur_year_max or job.salary.eur_year_min or 0
+
+
+def _is_other_site(known: Known, job: NormalizedJob, same_id: bool) -> bool:
+    if same_id and dedup.same_city(known.city, job.city):
+        return False  # la fonte ha solo precisato il luogo
+    return not dedup.same_site(known, job)
+
+
+def _restart(session: Session, existing: Job, job: NormalizedJob, now: dt.datetime) -> None:
+    """La posizione si apre in una sede migliore: la riga riparte da capo.
+
+    Si riscrive tutto, RAL e link compresi: la RAL di Torino accanto alla città
+    Milano sarebbe un dato falso. Riparte anche il mese, e cade il voto: un
+    annuncio nascosto perché a Torino non è un annuncio di Milano già rifiutato.
+    """
+    viste = {existing.city, *(existing.other_cities or ())}
+    _write_all(existing, job, now)
+    _add_cities(existing, viste)
+    session.execute(delete(Match).where(Match.job_id == existing.id))
+    session.execute(delete(JobRequirements).where(JobRequirements.job_id == existing.id))
+
+
+def _reopen_for_scoring(session: Session, job: Job) -> None:
+    """Il testo intero è arrivato dopo il voto: il voto va rifatto.
+
+    Lo Stadio 1 lascia l'annuncio visibile con il punteggio vecchio, e
+    ``filters.candidates`` lo riprende alla prossima valutazione.
+    """
+    job.embedding = None
+    session.execute(
+        update(Match)
+        .where(Match.job_id == job.id, Match.reached_stage >= 2)
+        .values(reached_stage=1)
+    )
+
+
+# --- scadenza -----------------------------------------------------------------
+
+
+def _application_exists() -> ColumnElement[bool]:
+    """Una candidatura avviata su questo annuncio, anche solo con il CV generato."""
+    return exists().where(
+        Match.job_id == Job.id,
+        or_(
+            Match.status == MatchStatus.APPLIED,
+            exists().where(Application.match_id == Match.id),
+        ),
+    )
+
+
+def _has_application(session: Session, job_id: int) -> bool:
+    return bool(session.scalar(select(_application_exists()).where(Job.id == job_id)))
+
+
+def expirable(adesso: dt.datetime) -> tuple[ColumnElement[bool], ...]:
+    """Attivo, visto la prima volta oltre un mese fa, senza candidatura."""
+    return (
+        Job.is_active.is_(True),
+        Job.first_seen_at < adesso - JOB_LIFETIME,
+        ~_application_exists(),
+    )
+
+
+def expire(session: Session, adesso: dt.datetime) -> int:
+    """Chiude gli annunci arrivati a un mese: via i testi, resta la riga.
+
+    La riga resta perché senza di lei un annuncio ancora online tornerebbe
+    domani come nuovo, con un'altra valutazione LLM. Le candidature non si
+    toccano: ``match`` e ``application`` cadono in cascata con ``job``, e un
+    annuncio per cui ci si è candidati deve restare leggibile.
+    """
+    ids = list(session.scalars(select(Job.id).where(*expirable(adesso))))
+    for inizio in range(0, len(ids), 1000):
+        lotto = ids[inizio : inizio + 1000]
+        session.execute(
+            update(Job)
+            .where(Job.id.in_(lotto))
+            .values(is_active=False, description_raw=None, description_clean="", embedding=None)
+        )
+        session.execute(
+            update(JobSourceLink).where(JobSourceLink.job_id.in_(lotto)).values(raw=None)
+        )
+        session.execute(delete(JobRequirements).where(JobRequirements.job_id.in_(lotto)))
+    return len(ids)
+
+
+def _write_all(riga: Job, job: NormalizedJob, now: dt.datetime) -> None:
+    """Scrive ogni campo: per una riga nuova, o per una che riparte da capo."""
+    riga.title = job.title
+    riga.company = job.company
+    riga.company_normalized = job.company_normalized
+    riga.canonical_key = job.canonical_key
+    riga.simhash = to_signed_64(job.simhash)
+    riga.content_hash = job.content_hash
+    riga.location_raw = job.location_raw
+    riga.city = job.city
+    riga.region = job.region
+    riga.country = job.country
+    riga.other_cities = list(job.other_cities)
+    riga.work_mode = job.work_mode
+    riga.salary_is_stated = job.salary.is_stated
+    riga.salary_min = job.salary.min
+    riga.salary_max = job.salary.max
+    riga.salary_currency = job.salary.currency
+    riga.salary_period = job.salary.period
+    riga.salary_eur_year_min = job.salary.eur_year_min
+    riga.salary_eur_year_max = job.salary.eur_year_max
+    riga.contract_type = job.contract_type
+    riga.seniority = job.seniority
+    riga.job_family = job.job_family
+    riga.description_raw = job.description_raw
+    riga.description_clean = job.description_clean
+    riga.lang = job.lang
+    riga.url = job.url
+    riga.apply_url = job.apply_url
+    riga.ats_type = job.ats_type
+    riga.ats_board_token = job.ats_board_token
+    riga.ats_job_id = job.ats_job_id
+    riga.posted_at = job.posted_at
+    riga.first_seen_at = now
+    riga.last_seen_at = now
+    riga.is_active = True
+    riga.embedding = None
 
 
 def _refresh(existing: Job, job: NormalizedJob, now: dt.datetime) -> Job:
@@ -379,7 +748,12 @@ def _refresh(existing: Job, job: NormalizedJob, now: dt.datetime) -> Job:
     di una board ATS il giorno dopo — degraderebbe il database a ogni run.
     """
     existing.last_seen_at = now
-    existing.is_active = True
+    _refresh_location(existing, job)
+    if job.company_normalized != existing.company_normalized and dedup.role_key(job):
+        existing.company = job.company
+        existing.company_normalized = job.company_normalized
+    existing.canonical_key = canonical_key(existing.company, job.title, existing.city)
+    _add_cities(existing, set(job.other_cities))
 
     if len(job.description_clean) > len(existing.description_clean or ""):
         existing.description_raw = job.description_raw
@@ -406,13 +780,31 @@ def _refresh(existing: Job, job: NormalizedJob, now: dt.datetime) -> Job:
 
     if job.posted_at and (existing.posted_at is None or job.posted_at < existing.posted_at):
         existing.posted_at = job.posted_at
-    if job.city and not existing.city:
-        existing.city = job.city
-    if job.country and not existing.country:
-        existing.country = job.country
-
     _refresh_classification(existing, job)
     return existing
+
+
+def _add_cities(existing: Job, viste: set[str | None]) -> None:
+    """Accumula le sedi viste. Non ne toglie: una ricerca ne mostra solo una parte."""
+    # ponytail: una sede chiusa resta elencata fino alla scadenza dell'annuncio.
+    pulite = (split_location(c, None)[0] for c in {*(existing.other_cities or ()), *viste} if c)
+    propria = city_key(existing.city)
+    existing.other_cities = sorted({c for c in pulite if c and city_key(c) != propria})
+
+
+def _refresh_location(existing: Job, job: NormalizedJob) -> None:
+    """Riscrive la città con le regole di oggi, e la riempie se mancava.
+
+    Le righe vecchie portano "Milano MI" o "Lombardia": senza riscriverle l'errore
+    di lettura resterebbe per tutta la vita dell'annuncio.
+    """
+    if job.city:
+        existing.city = job.city
+        existing.region = job.region or existing.region
+        existing.location_raw = job.location_raw
+    else:
+        existing.city = split_location(existing.city, existing.country)[0]
+    existing.country = existing.country or job.country
 
 
 def _refresh_classification(existing: Job, job: NormalizedJob) -> None:
@@ -429,7 +821,11 @@ def _refresh_classification(existing: Job, job: NormalizedJob) -> None:
     """
     if job.job_family:
         existing.job_family = job.job_family
-    if job.work_mode is not WorkMode.UNKNOWN:
+    # "In sede" non cancella "remoto": molte fonti lo dichiarano per difetto, e un
+    # remoto declassato sparisce dalla tabella perché è in un'altra città.
+    if job.work_mode is not WorkMode.UNKNOWN and not (
+        existing.work_mode is WorkMode.REMOTE and job.work_mode is WorkMode.ON_SITE
+    ):
         existing.work_mode = job.work_mode
     if job.seniority is not Seniority.UNKNOWN:
         existing.seniority = job.seniority
@@ -440,38 +836,39 @@ def _refresh_classification(existing: Job, job: NormalizedJob) -> None:
 
 
 def _upsert_link(
-    session: Session, job: Job, source: Source, variant: NormalizedJob, now: dt.datetime
+    session: Session,
+    links: dict[tuple[int, str], JobSourceLink],
+    job: Job,
+    source: Source,
+    variant: NormalizedJob,
+    now: dt.datetime,
 ) -> None:
-    link = session.scalars(
-        select(JobSourceLink)
-        .where(
-            JobSourceLink.source_id == source.id,
-            JobSourceLink.external_id == variant.external_id,
-        )
-        .limit(1)
-    ).first()
+    chiave = (source.id, variant.external_id)
+    link = links.get(chiave)
 
     if link is None:
-        session.add(
-            JobSourceLink(
-                job_id=job.id,
-                source_id=source.id,
-                external_id=variant.external_id,
-                url=variant.url,
-                fetched_at=now,
-                publisher=variant.publisher,
-                raw=variant.raw or None,
-            )
+        links[chiave] = JobSourceLink(
+            job_id=job.id,
+            source_id=source.id,
+            external_id=variant.external_id,
+            url=variant.url,
+            fetched_at=now,
+            publisher=variant.publisher,
+            raw=variant.raw or None,
         )
+        session.add(links[chiave])
         return
 
     link.fetched_at = now
     link.url = variant.url
     link.publisher = variant.publisher or link.publisher
-    link.raw = variant.raw or link.raw
+    if variant.raw:
+        link.raw = variant.raw
     # Lo stesso external_id puntava a un altro Job: succede quando la dedup
-    # unisce due annunci che prima erano separati.
-    link.job_id = job.id
+    # unisce due annunci che prima erano separati. Una candidatura però tiene i
+    # suoi: senza, resterebbe senza la fonte da cui si è partiti.
+    if link.job_id != job.id and not _has_application(session, link.job_id):
+        link.job_id = job.id
 
 
 # --- pipeline completa --------------------------------------------------------
@@ -502,7 +899,12 @@ def ingest(
         attive, query, get_settings(), progress=fascia(progress, 0, 85)
     )
     avanza(progress, 90, "unisco i duplicati")
-    report.groups = dedup.group(raccolti)
+    if not dry_run:
+        # Prima la scadenza, poi la scrittura: un annuncio appena uscito non deve
+        # essere unito a una riga che sta per essere svuotata.
+        report.expired = expire(session, utcnow())
+        raccolti = without_expired(session, raccolti, sources, query.city)
+    report.groups = dedup.group(raccolti, query.city)
 
     duplicati = len(raccolti) - len(report.groups)
     for esito in report.outcomes:
@@ -512,7 +914,11 @@ def ingest(
         esito.duplicate = round(duplicati * esito.fetched / len(raccolti)) if raccolti else 0
 
     if not dry_run:
-        report.persisted_new, report.persisted_updated = persist(session, report.groups, sources)
+        per_fonte, report.persisted_new, report.persisted_updated = persist(
+            session, report.groups, sources, query.city
+        )
+        for esito in report.outcomes:
+            esito.new = per_fonte[esito.slug]
         _write_run_rows(session, report, attive)
         for source in attive:
             ultimo = next((o for o in report.outcomes if o.slug == source.adapter), None)

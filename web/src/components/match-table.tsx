@@ -3,7 +3,7 @@ import Link from "next/link";
 import { SalaryCell, ScoreBadge, SourceList, WorkModeBadge } from "@/components/badges";
 import { RowActions } from "@/components/row-actions";
 import type { MatchListItem } from "@/lib/queries";
-import { CONTRACT_LABEL, formatDate, formatLocation, formatSalary } from "@/lib/format";
+import { CONTRACT_LABEL, formatDate, formatLocation, formatOtherCities, formatSalary } from "@/lib/format";
 
 /**
  * La tabella dei match.
@@ -78,6 +78,7 @@ export function MatchTable({ items }: { items: MatchListItem[] }) {
 
                 <td className="text-muted-foreground w-[11rem] px-3 py-4 align-middle text-sm">
                   <span className="line-clamp-2">{formatLocation(item)}</span>
+                  <Note item={item} />
                 </td>
 
                 <td className="px-3 py-4 align-middle">
@@ -130,6 +131,7 @@ export function MatchTable({ items }: { items: MatchListItem[] }) {
             <div className="text-muted-foreground mt-3 flex flex-wrap items-center gap-x-3 gap-y-2 text-sm">
               <WorkModeBadge mode={item.workMode} />
               <span>{formatLocation(item)}</span>
+              <Note item={item} />
               <SalaryCell value={formatSalary(item)} />
               <span className="num text-xs">{formatDate(item.postedAt)}</span>
               {item.status === "new" ? <NewFlag /> : null}
@@ -173,5 +175,29 @@ function Th({
     <th scope="col" className={`px-3 py-3 font-medium ${align} ${className}`}>
       {children}
     </th>
+  );
+}
+
+/**
+ * Le due note discrete accanto alla città: le altre sedi della stessa posizione
+ * e il testo troncato dalla fonte (il punteggio si basa su un estratto). Con
+ * più di due città l'elenco intero sta nel title e per lo screen reader.
+ */
+function Note({ item }: { item: MatchListItem }) {
+  const elenco = item.otherCities.join(", ");
+  return (
+    <>
+      {item.otherCities.length > 0 ? (
+        <span className="block text-xs" title={elenco}>
+          {formatOtherCities(item.otherCities)}
+          {item.otherCities.length > 2 ? <span className="sr-only"> ({elenco})</span> : null}
+        </span>
+      ) : null}
+      {item.partialText ? (
+        <span className="block text-xs italic" title="Il punteggio si basa su un estratto dell'annuncio">
+          testo parziale
+        </span>
+      ) : null}
+    </>
   );
 }

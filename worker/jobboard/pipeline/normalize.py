@@ -20,7 +20,11 @@ from typing import Any
 from ..models.enums import AtsType, ContractType, Seniority, WorkMode
 from ..sources.base import RawJob
 from . import salary as salary_mod
+from .places import display_city, names_province, region_name
 from .text import content_hash, html_to_text, normalize_company, normalize_key, simhash
+
+#: Un luogo: ``(città, regione, paese)``. Ogni pezzo può mancare.
+type Place = tuple[str | None, str | None, str | None]
 
 
 @dataclass(frozen=True)
@@ -64,14 +68,20 @@ class NormalizedJob:
     #: aggregatore. Passa da qui senza essere toccato: e' un nome proprio, e
     #: normalizzarlo vorrebbe dire riscrivere "LinkedIn" a modo nostro.
     publisher: str | None = None
+    #: Le altre sedi della stessa posizione, come ``(città, regione, paese)``.
+    other_places: tuple[Place, ...] = ()
     raw: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def other_cities(self) -> tuple[str, ...]:
+        return tuple(sorted({p[0] for p in self.other_places if p[0]}))
 
 
 def normalize(job: RawJob) -> NormalizedJob:
     """Traduce un annuncio grezzo nella forma canonica."""
     clean = html_to_text(job.description)
     title = tidy_title(job.title)
-    city, region, country = split_location(job.location, job.country)
+    (city, region, country), *altri = split_locations(job.location, job.country)
 
     return NormalizedJob(
         source=job.source,
@@ -101,6 +111,7 @@ def normalize(job: RawJob) -> NormalizedJob:
         ats_job_id=job.ats_job_id,
         posted_at=job.posted_at,
         publisher=job.publisher,
+        other_places=tuple(altri),
         raw=job.raw,
     )
 
@@ -142,6 +153,32 @@ _REMOTE = re.compile(
     r"\b(remote|remoto|da remoto|smart[- ]working|telelavoro|work from home)\b",
     re.IGNORECASE,
 )
+_FULL_REMOTE = re.compile(
+    r"\b(full[- ]remote|fully[- ]remote|100 ?% (?:da )?remot[eo]|remote 100 ?%)\b", re.IGNORECASE
+)
+#: "Non è previsto il full remote": la negazione sta poco prima, nella stessa
+#: frase. "Senza vincoli di sede" e "nessun obbligo" invece promettono, non negano.
+_NEGAZIONE = re.compile(
+    r"\b(?:non?|not|cannot|can't|isn't"
+    r"|(?:senza|without|nessun\w*)(?!\s+(?:\w+\s+)?(?:vincol|obblig|limit|problem|constraint)))\b",
+    re.IGNORECASE,
+)
+#: "Full remote dopo il primo anno", "riservato ai senior": non vale per tutti, o
+#: non da subito. Conta solo se segue subito: "full remote e contratto a tempo
+#: indeterminato dopo 6 mesi" è remoto dal primo giorno.
+_CONDIZIONE = re.compile(r"\s*(?:\w+\s+){0,2}?(?:dopo|after|riservat\w*|reserved)\b", re.IGNORECASE)
+
+
+def _promises_remote(testo: str) -> bool:
+    """``True`` se il testo promette il remoto pieno senza negarlo né condizionarlo."""
+    return any(
+        not _NEGAZIONE.search(frase[max(0, m.start() - 40) : m.start()])
+        and not _CONDIZIONE.match(frase, m.end())
+        for frase in re.split(r"[.\n;:,!?]", testo)
+        for m in _FULL_REMOTE.finditer(frase)
+    )
+
+
 _ONSITE = re.compile(
     r"\b(on[- ]?site|in sede|in presenza|presso la sede|office[- ]based)\b",
     re.IGNORECASE,
@@ -157,6 +194,11 @@ def work_mode(job: RawJob, description: str) -> WorkMode:
     fondo ad annunci rigorosamente on-site.
     """
     testa = f"{job.title}\n{job.location or ''}"
+    # JSearch dichiara ``false`` sul 97% degli annunci, anche su quelli che nel
+    # testo scrivono "full remote": quel falso non e' un dato, e prenderlo per
+    # buono faceva scartare per citta' dei lavori remoti.
+    if job.is_remote is False and not _HYBRID.search(testa) and _promises_remote(description):
+        return WorkMode.REMOTE
     # Un annuncio marcato remoto che parla di ibrido è ibrido: è il caso comune
     # degli aggregatori, che appiattiscono tutto su una spunta sì/no.
     if _HYBRID.search(testa):
@@ -262,7 +304,7 @@ _FAMILY_PATTERNS: tuple[tuple[str, str], ...] = (
     # "Softwareentwickler" e' una parola sola. Con "\bentwickler\b" nessun
     # annuncio tedesco veniva classificato, e la Germania e' uno dei mercati
     # scelti. Vale anche per "engineering" e "developers".
-    ("Software Developer", r"\b(software|developer|engineer|sviluppator|programmier)"),
+    ("Software Developer", r"\b(software|developer|engineer|sviluppat|programmier|programmat)"),
 )
 
 _FAMILIES = tuple((nome, re.compile(p, re.IGNORECASE)) for nome, p in _FAMILY_PATTERNS)
@@ -282,6 +324,7 @@ def job_family(title: str) -> str | None:
 #: scelti più quelli che ricorrono negli annunci remote.
 _COUNTRY_NAMES = {
     "italia": "IT", "italy": "IT", "italie": "IT", "italien": "IT",
+    "italian republic": "IT", "repubblica italiana": "IT", "it": "IT",
     "germania": "DE", "germany": "DE", "deutschland": "DE", "allemagne": "DE",
     "paesi bassi": "NL", "netherlands": "NL", "nederland": "NL", "holland": "NL",
     "spagna": "ES", "spain": "ES", "espana": "ES",
@@ -309,37 +352,68 @@ _NON_PLACES = frozenset(
         "eu", "europa", "multiple locations", "various", "n a", "unknown",
         "remote emea", "remote europe", "remote worldwide", "fully remote",
         "latam", "americas", "apac", "united states or canada",
+        # "Ovunque" come lo scrive Google for Jobs nelle lingue dei mercati cercati.
+        "varie sedi", "diverse sedi", "tutta italia", "nord italia", "centro italia",
+        "sud italia", "italia settentrionale", "italia centrale", "italia meridionale",
+        "sede da definire", "da definire",
+        "ovunque", "beliebiger ort", "cualquier lugar", "cualquier ubicacion", "overal",
+        "hybrid", "ibrido", "on-site", "onsite", "on site", "in sede", "full remote",
     }
 )  # fmt: skip
 
 _LOCATION_SPLIT = re.compile(r"[,/]|\s+[-–]\s+")  # noqa: RUF001
 
 
-def split_location(
-    raw: str | None, declared_country: str | None
-) -> tuple[str | None, str | None, str | None]:
+#: "(+ 1 altra)", "(MI)", "(Remote)": precisazioni, mai il nome del luogo.
+_PARENTESI = re.compile(r"\([^)]*\)")
+#: La sigla della provincia in coda: "Ivrea TO". Vale solo per l'Italia.
+_SIGLA = re.compile(r"\s+[A-Z]{2}$")
+
+
+def split_locations(raw: str | None, declared_country: str | None) -> list[Place]:
+    """Tutte le sedi di un annuncio, la principale per prima. Mai vuota.
+
+    Il punto e virgola separa le sedi ("London, UK; Milan, Italy"): prenderne
+    una sola faceva sparire Milano ogni volta che non era la prima.
+    """
+    pezzi = [p for p in (raw or "").split(";") if p.strip()]
+    if len(pezzi) < 2:
+        return [split_location(raw, declared_country)]
+    sedi = [split_location(p, declared_country if i == 0 else None) for i, p in enumerate(pezzi)]
+    return list(dict.fromkeys(sedi))
+
+
+def split_location(raw: str | None, declared_country: str | None) -> Place:
     """Da "Milano, Italia" a ``("Milano", None, "IT")``.
 
     Il paese dichiarato dalla fonte ha la precedenza sul testo: è un dato
     strutturato, mentre il testo è quello che ha scritto chi ha pubblicato.
+
+    Paese, regione e provincia **non sono una città**: prendere il primo pezzo
+    qualunque fosse salvava "Lombardia" e "Italian Republic" come città, e il
+    filtro le scartava perché diverse da Milano.
     """
     country = declared_country.upper()[:2] if declared_country else None
-    if not raw or not raw.strip():
-        return None, None, country
+    testo = _PARENTESI.sub(" ", raw or "").split(";")[0]
 
-    pezzi = [p.strip() for p in _LOCATION_SPLIT.split(raw) if p.strip()]
-    if not pezzi:
-        return None, None, country
+    citta = regione = None
+    for pezzo in (p.strip() for p in _LOCATION_SPLIT.split(testo)):
+        chiave = normalize_key(pezzo)
+        if not chiave or chiave in _NON_PLACES or names_province(pezzo):
+            continue
+        if codice := _COUNTRY_NAMES.get(chiave):
+            country = country or codice
+        elif country in (None, "IT") and (nome := region_name(pezzo)):
+            regione = nome
+        elif citta is None:
+            citta = pezzo
+        elif regione is None:
+            regione = pezzo
 
-    if len(pezzi) > 1 and (codice := _COUNTRY_NAMES.get(normalize_key(pezzi[-1]))):
-        country = country or codice
-        pezzi = pezzi[:-1]
-    elif len(pezzi) == 1 and (codice := _COUNTRY_NAMES.get(normalize_key(pezzi[0]))):
-        # Il campo conteneva solo il paese: nessuna città da estrarre.
-        return None, None, country or codice
-
-    citta = pezzi[0] if pezzi and normalize_key(pezzi[0]) not in _NON_PLACES else None
-    regione = pezzi[1] if len(pezzi) > 1 else None
+    if citta and country in (None, "IT"):
+        if country == "IT":
+            citta = _SIGLA.sub("", citta)
+        citta = display_city(citta)
     return citta, regione, country
 
 

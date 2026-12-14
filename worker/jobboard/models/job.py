@@ -89,6 +89,11 @@ class Job(Base, TimestampMixin):
     city: Mapped[str | None] = mapped_column(String(160))
     region: Mapped[str | None] = mapped_column(String(160))
     country: Mapped[str | None] = mapped_column(String(2))  # ISO 3166-1 alpha-2
+    #: Le altre citta' in cui la stessa azienda cerca la stessa posizione. ``city``
+    #: e' quella che interessa a Filippo; queste si mostrano soltanto.
+    other_cities: Mapped[list[str]] = mapped_column(
+        ARRAY(String), nullable=False, default=list, server_default=default_sql("'{}'")
+    )
     work_mode: Mapped[WorkMode] = enum_column(WorkMode, nullable=False, default=WorkMode.UNKNOWN)
 
     # --- retribuzione ---

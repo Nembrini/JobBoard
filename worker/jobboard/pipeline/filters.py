@@ -27,7 +27,9 @@ from sqlalchemy.orm import Session
 from ..models import Job, Match
 from ..models.enums import MatchStatus, WorkMode
 from .criteria import MatchCriteria
-from .text import normalize_company, normalize_key
+from .normalize import split_location
+from .places import home_region, in_home_area, names_province
+from .text import normalize_company
 
 #: Stati che rappresentano una decisione già presa da Filippo. Rivalutarli
 #: significherebbe riproporgli ogni giorno ciò che ha già scartato.
@@ -189,17 +191,37 @@ def _city_reject(job: Job, c: MatchCriteria, *, remoto: bool) -> Rejection | Non
     esclude comunque nulla (resta la regola trasversale), ma un annuncio che
     *dichiara* una città diversa dalla tua viene scartato per difetto: è
     l'inverso del filtro sul paese, dov'è la lista degli ammessi a essere
-    esplicita. Spegnibile da ``restrict_to_home_city`` per chi preferisce
+    esplicita. La provincia vale come la città (``places.in_home_area``), e un
+    annuncio che dichiara solo il paese o la regione non dichiara una città.
+
+    Il luogo si rilegge qui, dal testo della fonte, e non ci si fida della sola
+    colonna ``city``: le righe salvate con le regole vecchie portano ancora
+    "Milano MI" o "Italian Republic". Spegnibile da ``restrict_to_home_city`` per chi preferisce
     vedere anche gli annunci fuori sede.
     """
     if not c.restrict_to_home_city or not c.home_city or remoto:
         return None
 
-    città = (job.city or "").strip()
-    if not città:
-        return None  # il silenzio della fonte non è un rifiuto
+    if in_home_area(
+        c.home_city, job.country, job.city, job.location_raw, *(job.other_cities or ())
+    ):
+        return None
 
-    if normalize_key(città) != normalize_key(c.home_city):
+    # La colonna delle righe vecchie può contenere "Germany" o "Hybrid": la città
+    # vera sta allora nel testo della fonte ("Germany - Munich").
+    città, regione, _ = split_location(job.city, job.country)
+    città = città or split_location(job.location_raw, job.country)[0]
+    if città:
         return Rejection(job, "città", f"{città} non è {c.home_city} e l'annuncio non è remoto")
 
+    for testo in (job.city, job.location_raw):
+        if names_province(testo):
+            return Rejection(job, "città", f"{testo} non è {c.home_city}")
+
+    # Nessuna città: il silenzio della fonte non è un rifiuto. Una regione
+    # diversa dalla propria invece è un'affermazione, e incompatibile.
+    regione = regione or split_location(job.location_raw, job.country)[1]
+    casa = home_region(c.home_city)
+    if regione and casa and job.country == "IT" and regione != casa:
+        return Rejection(job, "città", f"{regione} non comprende {c.home_city}")
     return None

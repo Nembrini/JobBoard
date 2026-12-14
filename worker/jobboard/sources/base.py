@@ -18,12 +18,12 @@ import logging
 import re
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
 from ..config import Settings
@@ -43,6 +43,22 @@ class SourceError(RuntimeError):
 
 class SourceTemporaryError(SourceError):
     """Vale la pena ritentare: 429, 5xx, timeout, connessione caduta."""
+
+
+#: NUL e surrogati isolati. Il primo lo rifiuta Postgres (testo e JSONB), i secondi
+#: Pydantic e la codifica UTF-8. Le emoji intere non c'entrano: in Python sono un
+#: carattere solo, quindi un surrogato che si vede qui e' per forza spaiato.
+_NON_VALIDI = re.compile(r"[\x00\ud800-\udfff]")
+
+
+def _ripulisci(valore: Any) -> Any:
+    if isinstance(valore, str):
+        return _NON_VALIDI.sub("", valore)
+    if isinstance(valore, dict):
+        return {_ripulisci(k): _ripulisci(v) for k, v in valore.items()}
+    if isinstance(valore, list):
+        return [_ripulisci(v) for v in valore]
+    return valore
 
 
 class RawJob(BaseModel):
@@ -103,6 +119,16 @@ class RawJob(BaseModel):
     #: riprocessare senza rifare la chiamata, che con JSearch pesa sul budget.
     raw: dict[str, Any] = Field(default_factory=dict)
 
+    @model_validator(mode="before")
+    @classmethod
+    def _senza_caratteri_non_validi(cls, dati: Any) -> Any:
+        """Un carattere rotto in un annuncio non deve costare l'intera fonte.
+
+        E' successo: JSearch ha perso sette run per un solo testo. Anche ``raw`` va
+        ripulito, perche' li' l'errore arriverebbe solo alla scrittura.
+        """
+        return _ripulisci(dati)
+
     @field_validator("external_id")
     @classmethod
     def _entra_nella_colonna(cls, v: str) -> str:
@@ -149,7 +175,10 @@ class RawJob(BaseModel):
 _STOPWORDS = frozenset(
     {
         "senior", "junior", "lead", "staff", "principal", "mid", "level", "entry",
-        "and", "or", "the", "di", "de", "der", "und", "con", "per", "in", "at",
+        "and", "or", "the", "di", "de", "dei", "del", "der", "und", "con", "per", "in", "at",
+        # "engineer" da solo porta dentro gli ingegneri meccanici e civili: i
+        # mestieri informatici che lo usano li riconosce _RUOLI_TECH.
+        "engineer", "ingegnere",
     }
 )  # fmt: skip
 
@@ -158,6 +187,37 @@ _TOKENS = re.compile(r"[a-z0-9+#]+")
 #: Sotto questa lunghezza un token va confrontato per intero: "qa" come prefisso
 #: pescherebbe "qatar", "ai" pescherebbe "aircraft".
 _MIN_PREFIX_LEN = 4
+
+#: "Back-End", "back end" e "backend" sono la stessa parola. Spezzata, "full stack"
+#: lasciava "full" come parola di ricerca, e passava ogni "Full-time accountant".
+_COMPOSTE = re.compile(r"\b(full|back|front)[\s-]+(stack|end)\b")
+
+#: Espressioni che contengono una parola di ricerca ma indicano un venditore. Si
+#: toglie l'espressione e non si scarta il titolo: "Software Engineer, Sales
+#: Platform" resta un annuncio da tenere.
+_VENDITA = re.compile(r"\b(?:business|sales)\W+developer|\bsoftware\W+(?:sales|account)\b")
+
+#: Titoli da sviluppatore che non contengono nessuna parola di ricerca. Valgono
+#: solo se la ricerca riguarda lo sviluppo (``_RICERCA_SVILUPPO``).
+_RUOLI_TECH = re.compile(
+    r"\b(?:devops|sre)\b"
+    r"|(?<!\w)(?:frontend|backend|fullstack|web|mobile|android|ios|java|javascript|typescript"
+    r"|python|php|ruby|rust|go|golang|kotlin|scala|c\+\+|c#|\.net|node(?:\.?js)?|react|angular"
+    r"|vue|data|cloud|platform|machine learning|ml|ai|embedded|firmware)"
+    r"\W+(?:engineer|developer|programmer)"
+)
+
+#: Gli stessi, in italiano. Servono parole di ricerca italiane: il filtro non
+#: traduce, e chi cerca solo in inglese non vuole annunci italiani.
+_RUOLI_TECH_IT = re.compile(
+    r"\bprogrammator|\bprogrammatric|\bsviluppat(?:or|ric)|\binformatic"
+    r"|\bsviluppo\W+(?:\w+\W+)?(?:software|web|app|applica\w+|mobile|frontend|backend|fullstack)\b"
+    r"|\b(?:stage|stagista|tirocini\w*)\W+(?:(?:in|ambito|area|settore|reparto)\W+)*it\b"
+)
+
+_RICERCA_SVILUPPO = re.compile(r"\b(?:software|developer|programmer|fullstack|backend|frontend)")
+#: Serve anche a JSearch, per non cercare parole italiane all'estero.
+RICERCA_ITALIANA = re.compile(r"\b(?:sviluppat|programmat|ingegner|informatic)")
 
 
 def title_matches(title: str, keywords: Sequence[str], extra: str = "") -> bool:
@@ -172,16 +232,33 @@ def title_matches(title: str, keywords: Sequence[str], extra: str = "") -> bool:
     dentro "Senior Software Engineer" ne' dentro "Backend Developer", che sono
     esattamente gli annunci da tenere. Basta che una parola significativa della
     ricerca compaia nel titolo.
+
+    Da solo pero' non basta: "Java Engineer" e "Programmatore" non hanno parole in
+    comune con nessuna ricerca, e un'azienda che intitola cosi' spariva. Quando la
+    ricerca riguarda lo sviluppo valgono quindi anche ``_RUOLI_TECH`` e, se e' in
+    italiano, ``_RUOLI_TECH_IT``.
     """
     if not keywords:
         return True
 
-    parole = set(_TOKENS.findall(f"{title} {extra}".lower()))
+    titolo = _VENDITA.sub(" ", _unisci(title))
+    ricerche = _unisci(" | ".join(keywords))
+    italiana = RICERCA_ITALIANA.search(ricerche)
+    if (italiana or _RICERCA_SVILUPPO.search(ricerche)) and _RUOLI_TECH.search(titolo):
+        return True
+    if italiana and _RUOLI_TECH_IT.search(titolo):
+        return True
+
+    parole = set(_TOKENS.findall(f"{titolo} {_unisci(extra)}"))
     for keyword in keywords:
-        significative = [t for t in _TOKENS.findall(keyword.lower()) if t not in _STOPWORDS]
+        significative = [t for t in _TOKENS.findall(_unisci(keyword)) if t not in _STOPWORDS]
         if any(_present(token, parole) for token in significative):
             return True
     return False
+
+
+def _unisci(testo: str) -> str:
+    return _COMPOSTE.sub(r"\1\2", testo.lower())
 
 
 def _present(token: str, parole: set[str]) -> bool:
@@ -233,6 +310,9 @@ class SearchQuery:
     max_results_per_keyword: int = 50
     posted_within_days: int = 21
     remote_only: bool = False
+    #: La citta' preferita ("Milano"), per le API che sanno cercare per luogo.
+    #: ``None`` se non e' dichiarata: la ricerca resta allora nazionale.
+    city: str | None = None
 
 
 @dataclass
@@ -359,6 +439,10 @@ class SourceAdapter(ABC):
         self.settings = settings
         self.config = dict(config or {})
         self.rate_limit_per_min = rate_limit_per_min or self.default_rate_limit_per_min
+        #: Guasti parziali: una board caduta, un paese che risponde 503. La fonte
+        #: prosegue, ma la run li riporta e diventa ``partial``: scritti solo nel
+        #: log, una board morta restava invisibile dentro una run ``ok``.
+        self.warnings: list[str] = []
 
     @abstractmethod
     def fetch(self, query: SearchQuery, http: HttpClient) -> Iterator[RawJob]:
@@ -368,6 +452,27 @@ class SourceAdapter(ABC):
         rate limit valgono per l'intera sessione della fonte, e un adapter non puo'
         dimenticarsi di applicarli.
         """
+
+    def fetch_each(self, ricerche: Iterable[tuple[str, Iterator[RawJob]]]) -> Iterator[RawJob]:
+        """Esegue piu' ricerche indipendenti: quella che cade non ferma le altre.
+
+        ``except Exception`` e non ``SourceError``: una risposta con una forma
+        imprevista alza ``AttributeError``, e bastava quella a saltare tutto il
+        resto. Se cadono **tutte** il guasto e' della fonte, e va detto.
+        """
+        totale = cadute = 0
+        for nome, annunci in ricerche:
+            totale += 1
+            try:
+                yield from annunci
+            except Exception as exc:
+                cadute += 1
+                tipo = "" if isinstance(exc, SourceError) else f"{type(exc).__name__}: "
+                messaggio = f"{self.slug}/{nome}: {tipo}{' '.join(str(exc).split())[:300]}"
+                log.warning("%s", messaggio)
+                self.warnings.append(messaggio)
+        if cadute and cadute == totale:
+            raise SourceError(f"tutte le ricerche fallite ({totale}): {self.warnings[0]}")
 
     def is_configured(self) -> bool:
         """``True`` se ci sono tutte le chiavi necessarie."""

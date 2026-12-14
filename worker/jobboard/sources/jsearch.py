@@ -8,9 +8,9 @@ rischio concreto di ban dell'account (vedi ARCHITECTURE.md §2.1).
 più scarsa dell'intero sistema, e l'adapter è costruito attorno a questo vincolo:
 
 - un budget giornaliero esplicito, che l'adapter si rifiuta di superare;
-- le query si consumano **in ordine di priorità**, così se il budget finisce a
-  metà run a restare fuori sono le ricerche meno importanti, non le prime della
-  lista alfabetica;
+- le ricerche del giorno sono poche e **ruotano** (`ricerche_del_giorno`): due
+  terzi in Italia, un terzo all'estero, l'Italia per prima così se i ritentativi
+  mangiano il budget a restare fuori è l'estero;
 - il payload originale finisce in `job_source_link.raw`, così riprocessare non
   costa una seconda chiamata.
 
@@ -29,12 +29,14 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import math
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from typing import Any
 
 from ..models.enums import SalaryPeriod
 from .base import (
+    RICERCA_ITALIANA,
     HttpClient,
     RawJob,
     SearchQuery,
@@ -81,6 +83,57 @@ _PERIODS = {
 }
 
 
+#: Parola chiave, paese, citta' (``None`` = tutto il paese).
+Ricerca = tuple[str, str, str | None]
+
+
+def ricerche_del_giorno(
+    parole: Sequence[str],
+    paesi: Sequence[str],
+    budget: int,
+    oggi: dt.date,
+    citta: str | None,
+) -> list[Ricerca]:
+    """Come spendere oggi il budget: due terzi in Italia, un terzo all'estero.
+
+    Scorrere tutte le parole per tutti i paesi dava all'Italia due chiamate su sei,
+    e le parole italiane, in fondo all'elenco, non venivano mai cercate. Qui l'elenco
+    ruota con la data: nessuno stato da salvare, e una run ripetuta nello stesso
+    giorno rifa' le stesse ricerche.
+    """
+    giorno = oggi.toordinal()
+    codici = list(dict.fromkeys(p.lower() for p in paesi))
+    esteri = [p for p in codici if p != "it"]
+    in_italia = round(budget * 2 / 3) if esteri else budget
+    if "it" not in codici:
+        in_italia = 0
+
+    # Tre ricerche italiane su quattro puntano alla citta'. Quella nazionale resta
+    # perche' e' l'unica che trova i remoti italiani.
+    milanesi = _giro(parole, giorno, round(in_italia * 3 / 4)) if citta else []
+    nazionali = _giro(parole, giorno + len(milanesi), in_italia - len(milanesi))
+    piano: list[Ricerca] = [(p, "it", citta) for p in milanesi]
+    piano += [(p, "it", None) for p in nazionali]
+
+    # All'estero le parole italiane non trovano niente: ruotano solo in Italia.
+    straniere = [p for p in parole if not RICERCA_ITALIANA.search(p.lower())] or list(parole)
+    # Paese e parola avanzano insieme; a ogni giro completo la parola slitta di uno,
+    # altrimenti con tre parole e tre paesi le coppie sarebbero sempre le stesse.
+    ciclo = math.lcm(len(straniere), len(esteri)) if straniere and esteri else 1
+    coppie = [
+        (straniere[(k + k // ciclo) % len(straniere)], esteri[k % len(esteri)])
+        for k in range(len(straniere) * len(esteri))
+    ]
+    all_estero = budget - in_italia if esteri else 0
+    piano += [(p, paese, None) for p, paese in _giro(coppie, giorno * all_estero, all_estero)]
+    return piano
+
+
+def _giro[T](elenco: Sequence[T], da: int, quanti: int) -> list[T]:
+    """``quanti`` elementi consecutivi dell'elenco visto come un cerchio, senza doppioni."""
+    return [elenco[(da + i) % len(elenco)] for i in range(min(quanti, len(elenco)))]
+
+
 @register
 class JSearchAdapter(SourceAdapter):
     slug = "jsearch"
@@ -104,20 +157,17 @@ class JSearchAdapter(SourceAdapter):
         # errore che si accumula.
         inizio = http.calls
 
-        # Le combinazioni sono generate parola-per-parola e poi paese-per-paese, in
-        # quest'ordine: la prima parola chiave è quella che descrive meglio il
-        # profilo, ed è quella che deve girare su tutti i mercati prima che il
-        # budget finisca.
-        for keyword in query.keywords:
-            for country in query.countries:
-                if http.calls - inizio >= budget:
-                    log.warning(
-                        "budget JSearch esaurito (%d chiamate): saltate le ricerche "
-                        "rimanenti, riprendono domani",
-                        budget,
-                    )
-                    return
-                yield from self._search(http, keyword, country, query)
+        for keyword, country, city in ricerche_del_giorno(
+            query.keywords, query.countries, budget, dt.date.today(), query.city
+        ):
+            if http.calls - inizio >= budget:
+                log.warning(
+                    "budget JSearch esaurito (%d chiamate): saltate le ricerche "
+                    "rimanenti, riprendono domani",
+                    budget,
+                )
+                return
+            yield from self._search(http, keyword, country, city, query)
 
     def http_headers(self) -> dict[str, str]:
         return {
@@ -126,12 +176,14 @@ class JSearchAdapter(SourceAdapter):
         }
 
     def _search(
-        self, http: HttpClient, keyword: str, country: str, query: SearchQuery
+        self, http: HttpClient, keyword: str, codice: str, city: str | None, query: SearchQuery
     ) -> Iterator[RawJob]:
-        codice = country.lower()
-        dove = _COUNTRY_NAMES.get(codice, codice)
+        # La città si accoda e basta. Provato dal vivo: "sviluppatore software in
+        # Milano, Italy" non trova niente, "sviluppatore software milano" dieci
+        # annunci su dieci a Milano.
+        dove = city or f"in {_COUNTRY_NAMES.get(codice, codice)}"
         params = {
-            "query": keyword if query.remote_only else f"{keyword} in {dove}",
+            "query": keyword if query.remote_only else f"{keyword} {dove}",
             # Niente `page`: la v5 impagina con un cursore (`data.cursor`), non
             # con un numero. `num_pages` resta a 1 perche' **ogni pagina consuma
             # un credito**, e i crediti qui sono ~200 al mese.

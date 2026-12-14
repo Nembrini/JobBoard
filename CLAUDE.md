@@ -28,7 +28,7 @@ dell'intera macchina.
 ### Worker
 
 ```bash
-worker\.venv\Scripts\python.exe -m pytest -q              # 474 test, nessun database
+worker\.venv\Scripts\python.exe -m pytest -q              # 619 test, nessun database
 worker\.venv\Scripts\python.exe -m pytest tests/test_jsearch.py -q
 worker\.venv\Scripts\python.exe -m pytest -q -k "publisher"   # un singolo test
 worker\.venv\Scripts\ruff.exe check . --fix
@@ -147,7 +147,17 @@ Conseguenza sulle soglie: con vari criteri a 50, un annuncio davvero buono si fe
 resta uguale al resto dell'imbuto), ma qui è la lista degli ammessi a essere implicita e
 non esplicita, al contrario del filtro sul paese: senza, la dashboard si riempiva di
 annunci on-site in città che non erano mai state una destinazione plausibile. Spegnibile
-da `restrict_to_home_city` in `settings` per chi preferisce vederli comunque.
+da `restrict_to_home_city` in `settings` (pagina Impostazioni, sezione Città) per chi
+preferisce vederli comunque.
+
+Il luogo si confronta con `pipeline/places.py`, **mai per uguaglianza**: "Milano MI", "Milan,
+Italy" e "Lanza, Milano" sono tutti Milano, la provincia vale come la città, e un paese o una
+regione da soli sono una città non dichiarata.
+
+**Un annuncio vive 30 giorni dalla prima volta visto** (`ingest.expire`), poi perde i testi e
+diventa `is_active = false`. La riga resta di proposito: senza, un annuncio ancora online
+tornerebbe come nuovo il giorno dopo. Lo scaduto si riconosce dall'`external_id`, mai da
+azienda e titolo. Non scade mai chi ha una candidatura avviata.
 
 ### Fonti (`worker/jobboard/sources/`)
 

@@ -53,6 +53,9 @@ _CURRENCY_BY_COUNTRY = {
 #: Massimo consentito dall'API per pagina.
 _MAX_PER_PAGE = 50
 
+#: Raggio della ricerca in citta': copre l'hinterland, non le province vicine.
+_DISTANCE_KM = 20
+
 
 @register
 class AdzunaAdapter(SourceAdapter):
@@ -74,12 +77,26 @@ class AdzunaAdapter(SourceAdapter):
                 ", ".join(skipped),
             )
 
-        for country in countries:
-            for keyword in query.keywords:
-                yield from self._search(http, country, keyword, query)
+        # In Italia ogni parola si cerca due volte: la ricerca nazionale da sola
+        # dava a Milano un annuncio su dieci, quella in citta' da sola perderebbe i
+        # remoti.
+        yield from self.fetch_each(
+            (
+                f"{country} {keyword}" + (f" ({where})" if where else ""),
+                self._search(http, country, keyword, query, where),
+            )
+            for country in countries
+            for keyword in query.keywords
+            for where in ((None, query.city) if country == "it" and query.city else (None,))
+        )
 
     def _search(
-        self, http: HttpClient, country: str, keyword: str, query: SearchQuery
+        self,
+        http: HttpClient,
+        country: str,
+        keyword: str,
+        query: SearchQuery,
+        where: str | None = None,
     ) -> Iterator[RawJob]:
         per_page = min(query.max_results_per_keyword, _MAX_PER_PAGE)
         params = {
@@ -90,6 +107,8 @@ class AdzunaAdapter(SourceAdapter):
             "max_days_old": query.posted_within_days,
             "content-type": "application/json",
         }
+        if where:
+            params |= {"where": where, "distance": _DISTANCE_KM}
         if query.remote_only:
             params["what_or"] = "remote smart working telelavoro"
 
@@ -107,7 +126,7 @@ def _to_raw_job(entry: dict[str, Any], country: str) -> RawJob | None:
         return None
 
     company = (entry.get("company") or {}).get("display_name") or "Azienda non dichiarata"
-    location = (entry.get("location") or {}).get("display_name")
+    location = _location(entry.get("location") or {}, country)
 
     # "1" come stringa, non True: l'API restituisce i booleani come stringhe.
     predicted = str(entry.get("salary_is_predicted", "0")) == "1"
@@ -121,7 +140,7 @@ def _to_raw_job(entry: dict[str, Any], country: str) -> RawJob | None:
         company=str(company),
         url=str(entry.get("redirect_url") or ""),
         description=str(entry.get("description") or ""),
-        location=str(location) if location else None,
+        location=location,
         country=country.upper(),
         posted_at=parse_iso(entry.get("created")),
         salary_min=salary_min,
@@ -135,6 +154,19 @@ def _to_raw_job(entry: dict[str, Any], country: str) -> RawJob | None:
         or None,
         raw=entry,
     )
+
+
+def _location(luogo: dict[str, Any], country: str) -> str | None:
+    """Il comune, non il quartiere.
+
+    ``display_name`` mette il quartiere per primo ("Lanza, Milano"), e la citta'
+    risultava "Lanza". In Italia ``area`` va dal paese al quartiere: il comune e'
+    il quarto elemento, la regione il secondo.
+    """
+    area = luogo.get("area") or []
+    if country == "it" and len(area) >= 4:
+        return f"{area[3]}, {area[1]}"
+    return str(luogo.get("display_name") or "") or None
 
 
 def _number(value: Any) -> float | None:

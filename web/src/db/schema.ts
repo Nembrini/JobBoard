@@ -87,6 +87,7 @@ export const job = pgTable("job", {
   city: varchar("city", { length: 160 }),
   region: varchar("region", { length: 160 }),
   country: varchar("country", { length: 2 }),
+  otherCities: text("other_cities").array().notNull(),
   workMode: varchar("work_mode", { length: 32 }).$type<WorkMode>().notNull().default("unknown"),
   salaryIsStated: boolean("salary_is_stated").notNull().default(false),
   salaryMin: integer("salary_min"),
