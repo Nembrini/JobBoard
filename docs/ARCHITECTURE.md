@@ -845,6 +845,48 @@ Tre trappole trovate provandole, tutte silenziose:
 3. **Greenhouse e Arbeitnow restituiscono l'HTML con le entità già codificate**: senza
    `unescape` la descrizione è un muro di `&lt;p&gt;`.
 
+### Le board escono da `source.config` (dicembre 2026)
+
+Fino a dicembre le board seguite erano una lista di token in `source.config["boards"]`
+di ciascun adapter ATS, con i nomi corretti in `config["board_names"]`, e si
+modificavano solo con `jb sources boards`. Tre limiti venuti fuori allargando la ricerca
+alle aziende della zona:
+
+- **la dashboard non poteva aggiungerne.** Un JSONB dentro la riga della fonte non ha
+  una forma che Drizzle conosca, e scriverci da Vercel avrebbe significato riscrivere
+  l'intera config di un adapter per aggiungere un token;
+- **una board non aveva uno stato.** Una board proposta dalla scoperta automatica,
+  una in pausa, una con un ATS che il sistema non sa ancora leggere non avevano dove
+  stare, se non in liste parallele dentro la stessa config;
+- **una board caduta spariva nel messaggio della run.** Il guasto finiva in
+  `run.error` della fonte, mescolato a quello delle altre board, e il giorno dopo era
+  sovrascritto.
+
+Ora c'è la tabella `board`: URL, `ats_type`, token, nome, stato, origine, ultimo errore,
+giri falliti di fila. La pagina «Aziende» incolla solo l'URL; il worker riconosce l'ATS
+col task `verify_board`, perché le firme degli ATS vivono solo in Python e quella di
+SuccessFactors richiede di scaricare la pagina. Un ATS non riconosciuto mette la board
+«in attesa», non la rifiuta.
+
+Lo spostamento **non cambia lo slug della fonte né l'`external_id`** (`{token}:{id}`):
+un annuncio già raccolto si riconosce da quei due valori, e cambiandoli tornerebbero
+tutti come nuovi. Gli adapter restano senza database: la raccolta legge la tabella e
+passa a ciascuno le board seguite del suo ATS.
+
+La migration è divisa in due perché il database è condiviso con il worker di Task
+Scheduler, che gira col codice che trova nella cartella principale: `2b2b9db1caf9`
+crea la tabella e copia le board senza togliere niente, `6936fe16a1ee` pulisce
+`source.config` e va applicata solo quando quel worker legge già la tabella.
+
+Una board che smette di rispondere **resta seguita**: la dashboard la mostra «in
+errore» con l'ultimo messaggio e da quanti giri. Nessuna pausa automatica, perché una
+board vuota per qualche giorno è normale e una pausa decisa dal sistema è una board
+che nessuno ricorda di riaccendere.
+
+Ogni annuncio letto da una board ha `publisher` «Sito aziendale», qualunque ATS ci sia
+dietro: la colonna Fonte dice dove vive l'annuncio, l'ATS resta in `ats_type` e decide
+come ci si candida.
+
 ### Il filtro per parole chiave confronta parole, non frasi
 
 Le fonti che restituiscono l'intera board vanno filtrate in locale, altrimenti una sola

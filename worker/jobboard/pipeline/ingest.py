@@ -23,6 +23,7 @@ from sqlalchemy.orm import Session, defer
 from ..config import Settings, get_settings
 from ..models import (
     Application,
+    Board,
     Job,
     JobRequirements,
     JobSourceLink,
@@ -32,9 +33,18 @@ from ..models import (
     Source,
 )
 from ..models.base import utcnow
-from ..models.enums import AtsType, ContractType, MatchStatus, RunStatus, Seniority, WorkMode
+from ..models.enums import (
+    AtsType,
+    BoardStatus,
+    ContractType,
+    MatchStatus,
+    RunStatus,
+    Seniority,
+    WorkMode,
+)
 from ..schemas import MasterProfile
 from ..sources import SearchQuery, SourceError, all_adapter_classes, get_adapter_class
+from ..sources.ats import AtsBoardAdapter
 from . import dedup
 from .criteria import load_criteria
 from .dedup import JobGroup, Known, Listing
@@ -73,6 +83,8 @@ class SourceOutcome:
     api_calls: int = 0
     elapsed: float = 0.0
     error: str | None = None
+    #: Board lette in questo giro -> ``None`` o l'errore (``SourceAdapter.ricerche``).
+    ricerche: dict[str, str | None] = field(default_factory=dict)
 
 
 @dataclass
@@ -110,8 +122,8 @@ class IngestReport:
 def sync_sources(session: Session) -> list[Source]:
     """Allinea la tabella ``source`` agli adapter registrati nel codice.
 
-    Le righe esistenti non vengono toccate: contengono le board seguite e il
-    flag ``enabled``, che sono scelte dell'utente. Qui si aggiungono soltanto
+    Le righe esistenti non vengono toccate: contengono il flag ``enabled``, che
+    e' una scelta dell'utente. Qui si aggiungono soltanto
     gli adapter nuovi.
     """
     esistenti = {s.adapter: s for s in session.scalars(select(Source))}
@@ -249,8 +261,13 @@ def collect(
     query: SearchQuery,
     settings: Settings | None = None,
     progress: Progress | None = None,
+    boards: Sequence[Board] = (),
 ) -> tuple[list[NormalizedJob], list[SourceOutcome]]:
-    """Interroga le fonti indicate. Nessuna scrittura sul database."""
+    """Interroga le fonti indicate. Nessuna scrittura sul database.
+
+    ``boards`` sono le righe della tabella ``board``: ogni adapter ATS riceve le
+    seguite del suo tipo, le altre (in pausa, proposte, in attesa) non si leggono.
+    """
     settings = settings or get_settings()
     raccolti: list[NormalizedJob] = []
     esiti: list[SourceOutcome] = []
@@ -273,11 +290,23 @@ def collect(
             )
             if missing := adapter.missing_settings():
                 raise SourceError(f"configurazione incompleta: manca {', '.join(missing)}")
+            if isinstance(adapter, AtsBoardAdapter):
+                adapter.boards = {
+                    b.token: b.company
+                    for b in boards
+                    if b.token
+                    and b.ats_type == adapter.ats_type
+                    and b.status == BoardStatus.FOLLOWED
+                }
 
             with adapter.new_client() as http:
-                for grezzo in adapter.fetch(query, http):
-                    raccolti.append(normalize(grezzo))
-                    esito.fetched += 1
+                try:
+                    for grezzo in adapter.fetch(query, http):
+                        raccolti.append(normalize(grezzo))
+                        esito.fetched += 1
+                finally:
+                    # Anche quando cadono tutte: e' proprio il caso da contare.
+                    esito.ricerche = dict(adapter.ricerche)
             if adapter.warnings:
                 esito.status = RunStatus.PARTIAL
                 esito.error = "; ".join(adapter.warnings)
@@ -299,6 +328,26 @@ def collect(
         )
 
     return raccolti, esiti
+
+
+def segna_esito_board(boards: Iterable[Board], esiti: Iterable[SourceOutcome]) -> None:
+    """Conta i giri falliti di fila di ogni board letta; uno riuscito li azzera.
+
+    Solo le board che la raccolta ha davvero interrogato: una fonte che non ha
+    girato non dice niente sulle sue board. Nessuna pausa automatica — la board
+    resta seguita e la dashboard la mostra «in errore» con l'ultimo messaggio.
+    """
+    per_fonte = {e.slug: e.ricerche for e in esiti}
+    for board in boards:
+        ricerche = per_fonte.get(board.ats_type.value, {})
+        if board.token is None or board.token not in ricerche:
+            continue
+        if errore := ricerche[board.token]:
+            board.failed_runs = (board.failed_runs or 0) + 1
+            board.last_error = errore
+        else:
+            board.failed_runs = 0
+            board.last_error = None
 
 
 # --- persistenza --------------------------------------------------------------
@@ -895,8 +944,9 @@ def ingest(
     query = build_query(session, keywords=keywords, countries=countries, limit=limit)
     report = IngestReport(batch_id=str(uuid.uuid4()), query=query, dry_run=dry_run)
 
+    boards = list(session.scalars(select(Board)))
     raccolti, report.outcomes = collect(
-        attive, query, get_settings(), progress=fascia(progress, 0, 85)
+        attive, query, get_settings(), progress=fascia(progress, 0, 85), boards=boards
     )
     avanza(progress, 90, "unisco i duplicati")
     if not dry_run:
@@ -920,6 +970,7 @@ def ingest(
         for esito in report.outcomes:
             esito.new = per_fonte[esito.slug]
         _write_run_rows(session, report, attive)
+        segna_esito_board(boards, report.outcomes)
         for source in attive:
             ultimo = next((o for o in report.outcomes if o.slug == source.adapter), None)
             if ultimo is not None:

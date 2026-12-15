@@ -50,7 +50,7 @@ fixture.
 .\jb matches criteria --top-n 100 --reserved-floor 10   # tetto Stadio 2 e riserva per le fonti a budget
 .\jb work                         # consumer della coda + battito; --once per un giro solo
 .\jb work trigger                 # accoda un run_pipeline, per Task Scheduler (Fase 8.1/8.2)
-.\jb sources list|enable|boards
+.\jb sources list|enable
 .\jb profile import|load|embed|show
 .\jb info show|add|remove|clear   # pool di informazioni applicante (facoltativo per la Fase 6)
 .\jb cv generate <match-id>       # CV su misura; --no-upload lo lascia solo su disco
@@ -173,6 +173,13 @@ aggiungerlo all'elenco in `sources/__init__.py`.
 - `external_id` deve essere **stabile fra due run**, altrimenti lo stesso annuncio risulta
   nuovo ogni giorno. Oltre 300 caratteri viene sostituito dal suo hash — mai troncato, che
   farebbe collidere annunci diversi in silenzio.
+- **Le board aziendali stanno nella tabella `board`**, non in `source.config`: si
+  aggiungono dalla pagina «Aziende», incollando solo l'URL, e il worker ne riconosce l'ATS
+  col task `verify_board` (`sources/ats.py::riconosci_board`). La raccolta passa a ogni
+  adapter ATS le board seguite del suo tipo; lo slug della fonte e l'`external_id`
+  `{token}:{id}` restano quelli di prima, altrimenti gli annunci tornerebbero nuovi. Ogni
+  annuncio letto da una board ha `publisher` «Sito aziendale». Una board che non risponde
+  resta seguita e conta i giri falliti: nessuna pausa automatica.
 - JSearch è l'unica via legale verso LinkedIn/Indeed, con ~200 chiamate al mese: il budget
   conta le richieste HTTP davvero partite, retry inclusi. La sua v5 ha cambiato endpoint,
   forma della risposta e nomi dei campi senza preavviso; `tests/test_jsearch.py` fissa la

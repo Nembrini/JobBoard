@@ -54,6 +54,7 @@ def test_i_gestori_registrati_coprono_i_tipi_che_la_dashboard_sa_accodare() -> N
 
     assert TaskType.RUN_PIPELINE in HANDLERS
     assert TaskType.REPARSE_PROFILE in HANDLERS
+    assert TaskType.VERIFY_BOARD in HANDLERS
 
 
 # --- task orfani ---------------------------------------------------------------

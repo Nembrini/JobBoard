@@ -18,6 +18,8 @@ from .enums import (
     ApplicationStatus,
     ApplicationTier,
     AtsType,
+    BoardOrigin,
+    BoardStatus,
     ContractType,
     EmailClass,
     LlmUsagePurpose,
@@ -29,7 +31,7 @@ from .enums import (
     TaskType,
     WorkMode,
 )
-from .job import Job, JobRequirements, JobSourceLink, Source
+from .job import Board, Job, JobRequirements, JobSourceLink, Source
 from .match import Match
 from .ops import LLMUsageLog, Run, Setting, Task, WorkerHeartbeat
 from .profile import ApplicantInfo, CandidateProfile, Profile
@@ -45,6 +47,9 @@ __all__ = [
     "ApplicationTier",
     "AtsType",
     "Base",
+    "Board",
+    "BoardOrigin",
+    "BoardStatus",
     "CandidateProfile",
     "ContractType",
     "EmailClass",

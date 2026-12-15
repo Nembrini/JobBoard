@@ -295,6 +295,11 @@ La conseguenza onesta è che si vede ciò che Google ha indicizzato, non l'inter
 Le job board degli ATS (Greenhouse, Lever, Ashby, Workable) restano la fonte migliore: dati
 puliti, e l'unica dove l'invio automatico è documentato e previsto.
 
+Le aziende da seguire si scelgono dalla pagina **Aziende** della dashboard: si incolla
+l'indirizzo della pagina lavora-con-noi e il worker ne riconosce l'ATS. Una pagina con un
+ATS che il sistema non sa ancora leggere resta «in attesa»; gli annunci letti dalle board
+compaiono con la fonte «Sito aziendale».
+
 ## Costi e backup
 
 `/costi` mostra token e costo stimato dei modelli LLM per scopo (punteggi, CV,

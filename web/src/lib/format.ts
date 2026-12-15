@@ -201,6 +201,9 @@ const SOURCE_LABEL: Record<string, string> = {
   lever: "Lever",
   ashby: "Ashby",
   workable: "Workable",
+  // Il `publisher` di ogni annuncio letto da una board diretta, qualunque ATS ci
+  // sia dietro (`SITO_AZIENDALE` in `worker/jobboard/sources/ats.py`).
+  sitoaziendale: "Sito aziendale",
 };
 
 export function formatSource(value: string): string {

@@ -21,12 +21,14 @@ from sqlalchemy.orm import Session
 
 from .apply.router import decide_tier
 from .db import session_scope
-from .models import Application, ApplicationEvent, Job, Match, WorkerHeartbeat
+from .models import Application, ApplicationEvent, Board, Job, Match, WorkerHeartbeat
 from .models.base import utcnow
 from .models.enums import (
     ApplicationEventType,
     ApplicationStatus,
     ApplicationTier,
+    AtsType,
+    BoardStatus,
     LlmUsagePurpose,
     RunStatus,
     TaskType,
@@ -39,6 +41,7 @@ if TYPE_CHECKING:
     from .config import Settings
     from .pipeline.ingest import IngestReport
     from .pipeline.match import MatchReport
+    from .sources import HttpClient
     from .tracking.imap_reader import EmailHeader
 
 log = logging.getLogger(__name__)
@@ -769,6 +772,75 @@ class _CandidaturaInAttesa:
     company_normalized: str
     since: dt.date
     known_message_ids: frozenset[str]
+
+
+@handler(TaskType.VERIFY_BOARD)
+def verify_board(ctx: Contesto) -> dict[str, Any]:
+    """Riconosce l'ATS di una board incollata nella pagina «Aziende».
+
+    Sta nel worker e non in dashboard perche' le firme degli ATS vivono solo in
+    Python, e quella di SuccessFactors (ticket 08) richiede di scaricare la
+    pagina. La board diventa «seguita» o «in attesa».
+    """
+    from .config import get_settings
+    from .sources import HttpClient
+
+    board_id = ctx.payload.get("board_id")
+    if not isinstance(board_id, int):
+        raise TaskError("payload senza board_id", definitivo=True)
+
+    with session_scope() as session:
+        board = session.get(Board, board_id)
+        if board is None:
+            raise TaskError(f"board {board_id} inesistente", definitivo=True)
+        with HttpClient() as http:
+            verifica_board(board, http, get_settings())
+
+        gemella = session.scalar(
+            select(Board).where(
+                Board.id != board.id, Board.ats_type == board.ats_type, Board.token == board.token
+            )
+        )
+        if board.token is not None and gemella is not None:
+            # La stessa board sotto un altro URL: resta la riga che c'era. Se era
+            # una proposta (scartata o no), incollarla vale come approvarla.
+            if gemella.status in (BoardStatus.PROPOSED, BoardStatus.REJECTED):
+                gemella.status = BoardStatus.FOLLOWED
+            session.delete(board)
+            return {"board_id": gemella.id, "doppione": True, "status": gemella.status.value}
+        return {
+            "board_id": board.id,
+            "status": board.status.value,
+            "ats_type": board.ats_type.value,
+        }
+
+
+def verifica_board(board: Board, http: HttpClient, settings: Settings) -> None:
+    """ATS, token, nome e stato di una board, a partire dal suo URL."""
+    from .sources import SourceError, get_adapter_class
+    from .sources.ats import AtsBoardAdapter, riconosci_board
+
+    riconosciuto = riconosci_board(board.url)
+    # Qui il riconoscimento che scarica la pagina (SuccessFactors su dominio
+    # aziendale, ticket 08), quando l'URL da solo non basta.
+    if riconosciuto is None:
+        board.ats_type = AtsType.UNKNOWN
+        board.token = None
+        board.status = BoardStatus.PENDING
+        return
+
+    board.ats_type, board.token = riconosciuto
+    board.status = BoardStatus.FOLLOWED
+    if board.company:
+        return
+    adapter = get_adapter_class(board.ats_type.value)(settings)
+    assert isinstance(adapter, AtsBoardAdapter)
+    try:
+        board.company = adapter.nome_board(board.token, http)
+    except SourceError as exc:
+        # Resta seguita: e' la prima raccolta a dire se la board e' sparita,
+        # e la pagina «Aziende» mostra intanto il messaggio.
+        board.last_error = f"{board.ats_type.value}/{board.token}: {exc}"
 
 
 @handler(TaskType.CHECK_EMAIL)

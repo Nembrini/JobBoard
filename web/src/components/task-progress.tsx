@@ -61,6 +61,11 @@ const TESTI: Record<TaskType, Testi> = {
     inCodaOffline: "Controllo della posta in coda: parte non appena il worker riparte.",
     inCorso: "Sto leggendo le risposte.",
   },
+  verify_board: {
+    inCoda: "Board in coda: il worker ne riconosce l'ATS entro mezzo minuto.",
+    inCodaOffline: "Board in coda: il worker la riconosce non appena riparte.",
+    inCorso: "Sto riconoscendo l'ATS della board.",
+  },
 };
 
 export function TaskProgress({

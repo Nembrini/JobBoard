@@ -39,6 +39,13 @@ def client(risponde: Risposta) -> Iterator[HttpClient]:
         yield http
 
 
+def con_board(adapter_cls: Any, *tokens: str) -> Any:
+    """Un adapter ATS con le board seguite date, come gliele passa la raccolta."""
+    adapter = adapter_cls(SETTINGS)
+    adapter.boards = dict.fromkeys(tokens)
+    return adapter
+
+
 def raccogli(adapter: Any, risponde: Risposta, query: SearchQuery = QUERY) -> list[RawJob]:
     with client(risponde) as http:
         return list(adapter.fetch(query, http))
@@ -64,7 +71,7 @@ def test_una_board_rotta_non_ferma_le_successive() -> None:
             return httpx.Response(404, text="Document not found")
         return httpx.Response(200, json=[_lever()])
 
-    adapter = LeverAdapter(SETTINGS, {"boards": ["rotta", "sparita", "buona"]})
+    adapter = con_board(LeverAdapter, "rotta", "sparita", "buona")
     annunci = raccogli(adapter, risponde)
 
     assert [a.ats_board_token for a in annunci] == ["buona"]
@@ -74,14 +81,14 @@ def test_una_board_rotta_non_ferma_le_successive() -> None:
 
 
 def test_se_cadono_tutte_le_board_la_fonte_fallisce() -> None:
-    adapter = LeverAdapter(SETTINGS, {"boards": ["a", "b"]})
+    adapter = con_board(LeverAdapter, "a", "b")
     with pytest.raises(SourceError, match="lever/a"):
         raccogli(adapter, lambda _: httpx.Response(404))
     assert len(adapter.warnings) == 2
 
 
 def test_una_board_vuota_non_e_un_guasto() -> None:
-    adapter = LeverAdapter(SETTINGS, {"boards": ["a"]})
+    adapter = con_board(LeverAdapter, "a")
     assert raccogli(adapter, lambda _: httpx.Response(200, json=[])) == []
     assert adapter.warnings == []
 
@@ -94,7 +101,7 @@ def test_lever_prova_il_server_europeo_dopo_un_404() -> None:
             return httpx.Response(200, json=[_lever()])
         return httpx.Response(404)
 
-    adapter = LeverAdapter(SETTINGS, {"boards": ["prima"]})
+    adapter = con_board(LeverAdapter, "prima")
     assert len(raccogli(adapter, risponde)) == 1
     assert adapter.warnings == []
 
@@ -107,7 +114,7 @@ def test_lever_non_va_in_europa_per_un_errore_diverso_dal_404() -> None:
         return httpx.Response(403)
 
     with pytest.raises(SourceError):
-        raccogli(LeverAdapter(SETTINGS, {"boards": ["prima"]}), risponde)
+        raccogli(con_board(LeverAdapter, "prima"), risponde)
     assert host == ["api.lever.co"]
 
 
@@ -115,7 +122,7 @@ def test_lever_non_va_in_europa_per_un_errore_diverso_dal_404() -> None:
 
 
 def _unico(adapter_cls: Any, payload: Any) -> RawJob:
-    adapter = adapter_cls(SETTINGS, {"boards": ["acme"]})
+    adapter = con_board(adapter_cls, "acme")
     [annuncio] = raccogli(adapter, lambda _: httpx.Response(200, json=payload))
     return annuncio
 

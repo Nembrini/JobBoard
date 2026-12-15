@@ -19,7 +19,14 @@ export function SiteHeader({
   current,
   subtitle,
 }: {
-  current: "annunci" | "cv" | "candidature" | "impostazioni" | "cronologia" | "costi";
+  current:
+    | "annunci"
+    | "cv"
+    | "candidature"
+    | "aziende"
+    | "impostazioni"
+    | "cronologia"
+    | "costi";
   subtitle?: React.ReactNode;
 }) {
   return (
@@ -36,6 +43,9 @@ export function SiteHeader({
             </LinkTab>
             <LinkTab href="/candidature" active={current === "candidature"}>
               Candidature
+            </LinkTab>
+            <LinkTab href="/aziende" active={current === "aziende"}>
+              Aziende
             </LinkTab>
             <LinkTab href="/cronologia" active={current === "cronologia"}>
               Cronologia

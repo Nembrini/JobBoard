@@ -189,26 +189,20 @@ def list_sources() -> None:
         table.add_column("Nome")
         table.add_column("Stato")
         table.add_column("Chiavi")
-        table.add_column("Board / config", overflow="fold")
         table.add_column("Ultima run")
 
         for riga in righe:
             adapter = get_adapter_class(riga.adapter)(settings, riga.config)
             mancanti = adapter.missing_settings()
-            boards = riga.config.get("boards") or []
             table.add_row(
                 riga.adapter,
                 riga.display_name,
                 "[green]attiva[/]" if riga.enabled else "[dim]spenta[/]",
                 "[red]" + ", ".join(mancanti) + "[/]" if mancanti else "[green]ok[/]",
-                ", ".join(str(b) for b in boards) if boards else "",
                 riga.last_run_at.strftime("%Y-%m-%d %H:%M") if riga.last_run_at else "mai",
             )
         console.print(table)
-        console.print(
-            "\nPer seguire una board aziendale: "
-            "[bold]jobboard sources boards greenhouse --add nomeazienda[/]"
-        )
+        console.print("\nLe board aziendali si seguono dalla pagina «Aziende» della dashboard.")
 
 
 @sources_app.command("enable")
@@ -221,36 +215,6 @@ def enable_source(
         riga = _find_source(session, slug)
         riga.enabled = not off
         console.print(f"{slug}: {'[dim]spenta[/]' if off else '[green]attiva[/]'}")
-
-
-@sources_app.command("boards")
-def manage_boards(
-    slug: Annotated[str, typer.Argument(help="greenhouse, lever, ashby o workable.")],
-    add: Annotated[list[str] | None, typer.Option("--add", help="Token da seguire.")] = None,
-    remove: Annotated[list[str] | None, typer.Option("--remove", help="Token da togliere.")] = None,
-) -> None:
-    """Gestisce le board aziendali seguite da un adapter ATS.
-
-    Il token e' il nome dell'azienda nell'URL della sua pagina lavora-con-noi:
-    ``boards.greenhouse.io/stripe`` -> ``stripe``,
-    ``jobs.lever.co/ro`` -> ``ro``, ``jobs.ashbyhq.com/ramp`` -> ``ramp``.
-    """
-    with session_scope() as session:
-        riga = _find_source(session, slug)
-        config = dict(riga.config)
-        boards = [str(b) for b in (config.get("boards") or [])]
-        for token in add or []:
-            if token not in boards:
-                boards.append(token)
-        for token in remove or []:
-            if token in boards:
-                boards.remove(token)
-
-        config["boards"] = boards
-        # JSONB non traccia le mutazioni: senza riassegnare il campo, SQLAlchemy
-        # non si accorge del cambiamento e non emette l'UPDATE.
-        riga.config = config
-        console.print(f"{slug}: {len(boards)} board seguite — {', '.join(boards) or 'nessuna'}")
 
 
 def _find_source(session: Session, slug: str) -> Source:

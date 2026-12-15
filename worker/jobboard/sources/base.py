@@ -443,6 +443,10 @@ class SourceAdapter(ABC):
         #: prosegue, ma la run li riporta e diventa ``partial``: scritti solo nel
         #: log, una board morta restava invisibile dentro una run ``ok``.
         self.warnings: list[str] = []
+        #: Esito di ogni ricerca di ``fetch_each``: ``None`` se ha risposto, il
+        #: messaggio se e' caduta. Per gli ATS una ricerca e' una board, e da qui
+        #: la raccolta conta i giri falliti di ciascuna.
+        self.ricerche: dict[str, str | None] = {}
 
     @abstractmethod
     def fetch(self, query: SearchQuery, http: HttpClient) -> Iterator[RawJob]:
@@ -471,6 +475,9 @@ class SourceAdapter(ABC):
                 messaggio = f"{self.slug}/{nome}: {tipo}{' '.join(str(exc).split())[:300]}"
                 log.warning("%s", messaggio)
                 self.warnings.append(messaggio)
+                self.ricerche[nome] = messaggio
+            else:
+                self.ricerche[nome] = None
         if cadute and cadute == totale:
             raise SourceError(f"tutte le ricerche fallite ({totale}): {self.warnings[0]}")
 

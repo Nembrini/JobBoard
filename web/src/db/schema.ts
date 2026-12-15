@@ -32,6 +32,8 @@ export type ApplicationEventType = "created" | "cv_generated" | "approved" | "pr
 export type ApplicationStatus = "draft" | "cv_ready" | "approved" | "needs_human" | "submitted" | "failed" | "withdrawn" | "acknowledged" | "interview" | "rejected" | "offer";
 export type ApplicationTier = "a_auto" | "b_assisted" | "c_manual";
 export type AtsType = "greenhouse" | "lever" | "ashby" | "workable" | "recruitee" | "smartrecruiters" | "workday" | "taleo" | "other" | "unknown";
+export type BoardOrigin = "manual" | "proposed";
+export type BoardStatus = "to_verify" | "followed" | "pending" | "paused" | "proposed" | "rejected";
 export type ContractType = "permanent" | "fixed_term" | "contract" | "internship" | "apprenticeship" | "part_time" | "unknown";
 export type LlmUsagePurpose = "match_scoring" | "cv_structure" | "cv_tailor" | "email_classify";
 export type MatchStatus = "new" | "seen" | "shortlist" | "hidden" | "applied";
@@ -39,7 +41,7 @@ export type RunStatus = "running" | "ok" | "partial" | "failed";
 export type SalaryPeriod = "hourly" | "daily" | "monthly" | "yearly";
 export type Seniority = "intern" | "junior" | "mid" | "senior" | "lead" | "principal" | "unknown";
 export type TaskStatus = "pending" | "running" | "done" | "failed" | "cancelled";
-export type TaskType = "run_pipeline" | "generate_cv" | "apply" | "reparse_profile" | "check_email";
+export type TaskType = "run_pipeline" | "generate_cv" | "apply" | "reparse_profile" | "check_email" | "verify_board";
 export type WorkMode = "on_site" | "hybrid" | "remote" | "unknown";
 
 export const applicantInfo = pgTable("applicant_info", {
@@ -50,6 +52,22 @@ export const applicantInfo = pgTable("applicant_info", {
 });
 export type ApplicantInfoRow = typeof applicantInfo.$inferSelect;
 export type NewApplicantInfo = typeof applicantInfo.$inferInsert;
+
+export const board = pgTable("board", {
+  id: serial("id").primaryKey(),
+  url: varchar("url", { length: 500 }).notNull(),
+  atsType: varchar("ats_type", { length: 32 }).$type<AtsType>().notNull().default("unknown"),
+  token: varchar("token", { length: 200 }),
+  company: varchar("company", { length: 300 }),
+  status: varchar("status", { length: 32 }).$type<BoardStatus>().notNull().default("to_verify"),
+  origin: varchar("origin", { length: 32 }).$type<BoardOrigin>().notNull().default("manual"),
+  lastError: text("last_error"),
+  failedRuns: smallint("failed_runs").notNull().default(0),
+  createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).notNull().defaultNow(),
+});
+export type BoardRow = typeof board.$inferSelect;
+export type NewBoard = typeof board.$inferInsert;
 
 export const candidateProfile = pgTable("candidate_profile", {
   id: serial("id").primaryKey(),

@@ -13,6 +13,7 @@ from sqlalchemy import (
     Index,
     Integer,
     LargeBinary,
+    SmallInteger,
     String,
     Text,
     UniqueConstraint,
@@ -21,7 +22,15 @@ from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .base import Base, TimestampMixin, default_sql, enum_column
-from .enums import AtsType, ContractType, SalaryPeriod, Seniority, WorkMode
+from .enums import (
+    AtsType,
+    BoardOrigin,
+    BoardStatus,
+    ContractType,
+    SalaryPeriod,
+    Seniority,
+    WorkMode,
+)
 
 
 class Source(Base, TimestampMixin):
@@ -55,6 +64,42 @@ class Source(Base, TimestampMixin):
     last_error: Mapped[str | None] = mapped_column(Text)
 
     links: Mapped[list[JobSourceLink]] = relationship(back_populates="source")
+
+
+class Board(Base, TimestampMixin):
+    """Una board aziendale, seguita o proposta: la pagina «Aziende» in dashboard.
+
+    Prima le board erano liste di token in ``source.config["boards"]``: le
+    toccava solo la CLI, non avevano uno stato ne' un errore, e la dashboard non
+    poteva aggiungerne. Vedi ARCHITECTURE.md, "Le board escono da source.config".
+
+    La fonte resta quella dell'ATS (``source.adapter`` = ``ats_type``) e
+    l'``external_id`` resta ``{token}:{id}``: e' il motivo per cui il token e'
+    una colonna a se' e non si ricava dall'URL a ogni giro.
+    """
+
+    __tablename__ = "board"
+    __table_args__ = (UniqueConstraint("ats_type", "token", name="uq_board_ats_type_token"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    #: Come l'ha incollato Filippo, o come l'ha trovato la scoperta.
+    url: Mapped[str] = mapped_column(String(500), nullable=False, unique=True)
+    ats_type: Mapped[AtsType] = enum_column(AtsType, nullable=False, default=AtsType.UNKNOWN)
+    #: Nullo finche' l'ATS non e' riconosciuto.
+    token: Mapped[str | None] = mapped_column(String(200))
+    #: Nullo = il nome che da' l'ATS, o il token. Correggibile dalla dashboard.
+    company: Mapped[str | None] = mapped_column(String(300))
+    status: Mapped[BoardStatus] = enum_column(
+        BoardStatus, nullable=False, default=BoardStatus.TO_VERIFY
+    )
+    origin: Mapped[BoardOrigin] = enum_column(
+        BoardOrigin, nullable=False, default=BoardOrigin.MANUAL
+    )
+    last_error: Mapped[str | None] = mapped_column(Text)
+    #: Giri di raccolta falliti di fila; torna a 0 al primo che risponde.
+    failed_runs: Mapped[int] = mapped_column(
+        SmallInteger, nullable=False, default=0, server_default=default_sql("0")
+    )
 
 
 class Job(Base, TimestampMixin):

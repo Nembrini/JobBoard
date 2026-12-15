@@ -22,6 +22,7 @@ EXPECTED_TABLES = {
     "applicant_info",
     "application",
     "application_event",
+    "board",
     "candidate_profile",
     "job",
     "job_requirements",

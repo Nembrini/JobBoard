@@ -8,16 +8,18 @@ Sono le fonti con i dati migliori dell'intero sistema, per tre motivi:
 3. **Nessuna chiave API**: gli endpoint delle job board sono pubblici perché
    servono a far girare il sito di carriere dell'azienda.
 
-Il prezzo è che vanno seguite azienda per azienda: la configurazione di ogni
-adapter contiene l'elenco dei *board token*, cioè il nome dell'azienda nell'URL
-della sua pagina lavora-con-noi. Una board che sparisce non deve fermare le
-altre, quindi ogni token è isolato (vedi ``SourceAdapter.fetch_each``).
+Il prezzo è che vanno seguite azienda per azienda: le board seguite stanno nella
+tabella ``board`` (pagina «Aziende» in dashboard), e ognuna ha il suo *board
+token*, cioè il nome dell'azienda nell'URL della sua pagina lavora-con-noi. Una
+board che sparisce non deve fermare le altre, quindi ogni token è isolato (vedi
+``SourceAdapter.fetch_each``).
 """
 
 from __future__ import annotations
 
 import html
 import logging
+import re
 from abc import abstractmethod
 from collections.abc import Iterable, Iterator
 from typing import Any, ClassVar
@@ -39,6 +41,11 @@ log = logging.getLogger(__name__)
 
 #: Lunghezza della colonna ``job.location_raw``.
 _MAX_LOCATION = 400
+
+#: ``publisher`` di ogni annuncio letto da una board diretta, qualunque ATS ci sia
+#: dietro: la colonna Fonte dice *dove* vive l'annuncio, l'ATS resta in
+#: ``ats_type`` e decide come ci si candida.
+SITO_AZIENDALE = "Sito aziendale"
 
 
 def join_locations(sedi: Iterable[object]) -> str | None:
@@ -63,14 +70,64 @@ def join_locations(sedi: Iterable[object]) -> str | None:
     return testo or None
 
 
+#: Firme degli ATS letti oggi, sull'URL che Filippo incolla: host e posizione del
+#: token. Bastano gli URL, senza scaricare la pagina, perche' questi quattro ATS
+#: tengono il token nel percorso o nel sottodominio. Le firme sono in
+#: ``research_notes/Monitoraggio siti career aziende/ats_endpoint_pubblici.md`` §4.
+_FIRME: tuple[tuple[AtsType, re.Pattern[str]], ...] = (
+    (
+        AtsType.GREENHOUSE,
+        re.compile(
+            r"^(?:job-)?boards(?:\.eu)?\.greenhouse\.io/embed/job_board\?(?:.*&)?for=([\w-]+)"
+        ),
+    ),
+    (AtsType.GREENHOUSE, re.compile(r"^boards-api(?:\.eu)?\.greenhouse\.io/v1/boards/([\w-]+)")),
+    (
+        AtsType.GREENHOUSE,
+        re.compile(r"^(?:job-)?boards(?:\.eu)?\.greenhouse\.io/(?!embed\b)([\w-]+)"),
+    ),
+    (AtsType.LEVER, re.compile(r"^jobs(?:\.eu)?\.lever\.co/([\w-]+)")),
+    (AtsType.LEVER, re.compile(r"^api(?:\.eu)?\.lever\.co/v0/postings/([\w-]+)")),
+    (AtsType.ASHBY, re.compile(r"^jobs\.ashbyhq\.com/([\w.-]+)")),
+    (AtsType.ASHBY, re.compile(r"^api\.ashbyhq\.com/posting-api/job-board/([\w.-]+)")),
+    (AtsType.WORKABLE, re.compile(r"^apply\.workable\.com/(?!api\b|j\b)([\w-]+)")),
+    (AtsType.WORKABLE, re.compile(r"^(?!www\.|apply\.)([\w-]+)\.workable\.com(?:/|$)")),
+)
+
+
+def riconosci_board(url: str) -> tuple[AtsType, str] | None:
+    """ATS e token di una board, se l'URL ha la firma di un ATS che si sa leggere.
+
+    ``None`` non vuol dire "board sbagliata": vuol dire che l'ATS va cercato
+    dentro la pagina (SuccessFactors su dominio aziendale, ticket 08) o che la
+    pagina e' fatta in casa. Chi chiama la mette "in attesa".
+    """
+    indirizzo = re.sub(r"^https?://", "", url.strip(), flags=re.IGNORECASE)
+    host, _, resto = indirizzo.partition("/")
+    indirizzo = f"{host.lower()}/{resto}"
+    for ats, firma in _FIRME:
+        if trovato := firma.match(indirizzo):
+            return ats, trovato.group(1)
+    return None
+
+
 class AtsBoardAdapter(SourceAdapter):
     """Base comune ai quattro ATS. Cambia l'endpoint, non la struttura."""
 
     ats_type: ClassVar[AtsType]
     default_rate_limit_per_min = 30
 
+    #: Board seguite, token -> nome dell'azienda corretto da Filippo (o ``None``).
+    #: Le passa la raccolta leggendo la tabella ``board``: l'adapter non tocca il
+    #: database. ``config["boards"]`` non si legge piu', vedi ARCHITECTURE.md.
+    boards: dict[str, str | None]
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.boards = {}
+
     def fetch(self, query: SearchQuery, http: HttpClient) -> Iterator[RawJob]:
-        tokens = [str(t) for t in (self.config.get("boards") or [])]
+        tokens = list(self.boards)
         if not tokens:
             log.info("%s: nessuna board configurata, niente da fare", self.slug)
             return
@@ -86,15 +143,21 @@ class AtsBoardAdapter(SourceAdapter):
     def fetch_board(self, token: str, http: HttpClient) -> Iterator[RawJob]:
         """Annunci di una singola board."""
 
+    def nome_board(self, token: str, http: HttpClient) -> str | None:
+        """Il nome dell'azienda secondo l'ATS, per una board appena aggiunta.
+
+        ``None`` dove l'ATS non lo espone (Lever, Ashby): vale allora il token.
+        """
+        return None
+
     def company_name(self, token: str, fallback: str | None = None) -> str:
         """Nome leggibile dell'azienda.
 
         Gli ATS espongono il token, non il nome: ``acme-inc`` invece di "Acme
-        Inc.". La mappa ``board_names`` in configurazione permette di correggerlo
-        dove conta, cioè sulla riga della tabella e dentro il CV generato.
+        Inc.". Il nome della board, corretto dalla pagina «Aziende», vince dove
+        conta, cioè sulla riga della tabella e dentro il CV generato.
         """
-        names = self.config.get("board_names") or {}
-        return str(names.get(token) or fallback or token.replace("-", " ").title())
+        return str(self.boards.get(token) or fallback or token.replace("-", " ").title())
 
 
 # --- Greenhouse ---------------------------------------------------------------
@@ -105,6 +168,10 @@ class GreenhouseAdapter(AtsBoardAdapter):
     slug = "greenhouse"
     display_name = "Greenhouse"
     ats_type = AtsType.GREENHOUSE
+
+    def nome_board(self, token: str, http: HttpClient) -> str | None:
+        payload = http.get_json(f"https://boards-api.greenhouse.io/v1/boards/{token}")
+        return str(payload.get("name") or "") or None
 
     def fetch_board(self, token: str, http: HttpClient) -> Iterator[RawJob]:
         url = f"https://boards-api.greenhouse.io/v1/boards/{token}/jobs"
@@ -133,6 +200,7 @@ class GreenhouseAdapter(AtsBoardAdapter):
                 posted_at=parse_iso(entry.get("first_published") or entry.get("updated_at")),
                 apply_url=str(absolute_url),
                 ats_type=self.ats_type,
+                publisher=SITO_AZIENDALE,
                 ats_board_token=token,
                 ats_job_id=str(job_id),
                 raw=entry,
@@ -189,6 +257,7 @@ class LeverAdapter(AtsBoardAdapter):
                 contract_hint=categories.get("commitment"),
                 apply_url=str(entry.get("applyUrl") or hosted),
                 ats_type=self.ats_type,
+                publisher=SITO_AZIENDALE,
                 ats_board_token=token,
                 ats_job_id=str(job_id),
                 raw=entry,
@@ -272,6 +341,7 @@ class AshbyAdapter(AtsBoardAdapter):
                 contract_hint=entry.get("employmentType"),
                 apply_url=str(entry.get("applyUrl") or job_url),
                 ats_type=self.ats_type,
+                publisher=SITO_AZIENDALE,
                 ats_board_token=token,
                 ats_job_id=str(job_id),
                 raw=entry,
@@ -286,6 +356,10 @@ class WorkableAdapter(AtsBoardAdapter):
     slug = "workable"
     display_name = "Workable"
     ats_type = AtsType.WORKABLE
+
+    def nome_board(self, token: str, http: HttpClient) -> str | None:
+        payload = http.get_json(f"https://apply.workable.com/api/v1/widget/accounts/{token}")
+        return str(payload.get("name") or "") or None
 
     def fetch_board(self, token: str, http: HttpClient) -> Iterator[RawJob]:
         url = f"https://apply.workable.com/api/v1/widget/accounts/{token}"
@@ -324,6 +398,7 @@ class WorkableAdapter(AtsBoardAdapter):
                 seniority_hint=entry.get("experience"),
                 apply_url=str(entry.get("application_url") or job_url),
                 ats_type=self.ats_type,
+                publisher=SITO_AZIENDALE,
                 ats_board_token=token,
                 ats_job_id=str(shortcode),
                 raw=entry,

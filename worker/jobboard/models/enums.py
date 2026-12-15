@@ -91,6 +91,33 @@ TIER_A_ATS: frozenset[AtsType] = frozenset(
 )
 
 
+class BoardStatus(StrEnum):
+    """Stato di una board aziendale (tabella ``board``, pagina «Aziende»).
+
+    «In errore» non e' uno stato: una board che smette di rispondere resta
+    seguita, con ``failed_runs`` e ``last_error``. Nessuna pausa automatica.
+    """
+
+    #: Appena incollata: il worker deve ancora riconoscerne l'ATS.
+    TO_VERIFY = "to_verify"
+    #: Letta a ogni raccolta.
+    FOLLOWED = "followed"
+    #: Seguita, ma con un ATS che il sistema non sa ancora leggere: la leggera'
+    #: il lettore delle pagine fatte in casa, quando ci sara'.
+    PENDING = "pending"
+    #: Messa in pausa da Filippo: resta in elenco e non si legge.
+    PAUSED = "paused"
+    #: Trovata dal sistema, aspetta l'approvazione di Filippo.
+    PROPOSED = "proposed"
+    #: Proposta e scartata: resta per non riproporla.
+    REJECTED = "rejected"
+
+
+class BoardOrigin(StrEnum):
+    MANUAL = "manual"  # incollata da Filippo
+    PROPOSED = "proposed"  # trovata dal sistema
+
+
 class MatchStatus(StrEnum):
     NEW = "new"
     SEEN = "seen"
@@ -178,6 +205,8 @@ class TaskType(StrEnum):
     APPLY = "apply"
     REPARSE_PROFILE = "reparse_profile"
     CHECK_EMAIL = "check_email"
+    #: Riconosce l'ATS di una board appena incollata in dashboard.
+    VERIFY_BOARD = "verify_board"
 
 
 class TaskStatus(StrEnum):
