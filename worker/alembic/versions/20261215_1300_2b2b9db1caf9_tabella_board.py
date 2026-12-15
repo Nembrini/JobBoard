@@ -9,7 +9,7 @@ codice vecchio dalla cartella principale:
 
 - crea ``board`` e ci copia le board di ``source.config["boards"]``, con il nome
   di ``config["board_names"]`` dove c'era. ``source.config`` resta com'e': lo
-  legge ancora il codice vecchio. Lo pulisce ``6936fe16a1ee``, dopo il merge;
+  legge ancora il codice vecchio. Lo pulira' una migration a parte, dopo il merge;
 - allarga il CHECK di ``task.task_type`` a ``verify_board``;
 - scrive «Sito aziendale» come ``publisher`` dei link gia' raccolti dalle board,
   quello che il codice nuovo scrive da se'. Lo slug della fonte e

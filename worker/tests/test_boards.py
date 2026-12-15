@@ -51,6 +51,11 @@ QUERY_TUTTO = SearchQuery(keywords=())
         ("https://jobs.ashbyhq.com/Ramp/", (AtsType.ASHBY, "Ramp")),
         ("https://apply.workable.com/moneyfarm/j/ABC123/", (AtsType.WORKABLE, "moneyfarm")),
         ("https://moneyfarm.workable.com/", (AtsType.WORKABLE, "moneyfarm")),
+        (
+            "https://boards.greenhouse.io/embed/job_board/js?for=stripe",
+            (AtsType.GREENHOUSE, "stripe"),
+        ),
+        ("https://jobs.ashbyhq.com/acme.", (AtsType.ASHBY, "acme")),
     ],
 )
 def test_l_ats_si_riconosce_dall_url(url: str, atteso: tuple[AtsType, str]) -> None:
@@ -64,6 +69,7 @@ def test_l_ats_si_riconosce_dall_url(url: str, atteso: tuple[AtsType, str]) -> N
         "https://boards.greenhouse.io/",
         "https://apply.workable.com/",
         "https://www.workable.com/",
+        "https://api.workable.com/spi/v3",
         "https://notgreenhouse.io/acme",
         "non un url",
     ],
@@ -232,7 +238,11 @@ def test_workable_da_il_nome_dell_azienda() -> None:
 
 
 def test_un_nome_corretto_da_filippo_non_si_sovrascrive() -> None:
-    board = Board(url="https://boards.greenhouse.io/datadog", company="Datadog Italia")
+    board = Board(
+        url="https://boards.greenhouse.io/datadog",
+        company="Datadog Italia",
+        status=BoardStatus.TO_VERIFY,
+    )
     assert _verifica(board) == []
     assert board.company == "Datadog Italia"
 
@@ -259,3 +269,10 @@ def test_se_l_ats_non_risponde_la_board_resta_seguita_con_l_errore() -> None:
     assert board.status is BoardStatus.FOLLOWED
     assert board.company is None
     assert "HTTP 404" in (board.last_error or "")
+
+
+def test_una_board_cambiata_prima_della_verifica_non_si_tocca() -> None:
+    """Messa in pausa mentre il worker era spento: la pausa e' una scelta di Filippo."""
+    board = Board(url="https://jobs.lever.co/prima", status=BoardStatus.PAUSED)
+    assert _verifica(board) == []
+    assert (board.status, board.token) == (BoardStatus.PAUSED, None)

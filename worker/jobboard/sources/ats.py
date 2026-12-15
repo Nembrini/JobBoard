@@ -78,7 +78,7 @@ _FIRME: tuple[tuple[AtsType, re.Pattern[str]], ...] = (
     (
         AtsType.GREENHOUSE,
         re.compile(
-            r"^(?:job-)?boards(?:\.eu)?\.greenhouse\.io/embed/job_board\?(?:.*&)?for=([\w-]+)"
+            r"^(?:job-)?boards(?:\.eu)?\.greenhouse\.io/embed/job_board(?:/js)?\?(?:.*&)?for=([\w-]+)"
         ),
     ),
     (AtsType.GREENHOUSE, re.compile(r"^boards-api(?:\.eu)?\.greenhouse\.io/v1/boards/([\w-]+)")),
@@ -88,10 +88,10 @@ _FIRME: tuple[tuple[AtsType, re.Pattern[str]], ...] = (
     ),
     (AtsType.LEVER, re.compile(r"^jobs(?:\.eu)?\.lever\.co/([\w-]+)")),
     (AtsType.LEVER, re.compile(r"^api(?:\.eu)?\.lever\.co/v0/postings/([\w-]+)")),
-    (AtsType.ASHBY, re.compile(r"^jobs\.ashbyhq\.com/([\w.-]+)")),
-    (AtsType.ASHBY, re.compile(r"^api\.ashbyhq\.com/posting-api/job-board/([\w.-]+)")),
+    (AtsType.ASHBY, re.compile(r"^jobs\.ashbyhq\.com/([\w-]+(?:\.[\w-]+)*)")),
+    (AtsType.ASHBY, re.compile(r"^api\.ashbyhq\.com/posting-api/job-board/([\w-]+(?:\.[\w-]+)*)")),
     (AtsType.WORKABLE, re.compile(r"^apply\.workable\.com/(?!api\b|j\b)([\w-]+)")),
-    (AtsType.WORKABLE, re.compile(r"^(?!www\.|apply\.)([\w-]+)\.workable\.com(?:/|$)")),
+    (AtsType.WORKABLE, re.compile(r"^(?!(?:www|apply|api)\.)([\w-]+)\.workable\.com(?:/|$)")),
 )
 
 

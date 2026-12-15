@@ -1,6 +1,6 @@
 import "server-only";
 
-import { and, asc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, ne, sql } from "drizzle-orm";
 import { z } from "zod";
 
 import { getDb } from "@/db";
@@ -46,7 +46,7 @@ export async function getBoards(): Promise<BoardVista[]> {
   const righe = await getDb()
     .select()
     .from(board)
-    .where(sql`${board.status} <> 'rejected'`)
+    .where(ne(board.status, "rejected"))
     .orderBy(asc(board.createdAt));
   return righe.map((r) => ({
     id: r.id,

@@ -796,12 +796,17 @@ def verify_board(ctx: Contesto) -> dict[str, Any]:
         with HttpClient() as http:
             verifica_board(board, http, get_settings())
 
-        gemella = session.scalar(
-            select(Board).where(
-                Board.id != board.id, Board.ats_type == board.ats_type, Board.token == board.token
+        # Senza no_autoflush la query scriverebbe prima ATS e token della board,
+        # e contro una gemella cadrebbe sul vincolo unico prima di trovarla.
+        with session.no_autoflush:
+            gemella = board.token and session.scalar(
+                select(Board).where(
+                    Board.id != board.id,
+                    Board.ats_type == board.ats_type,
+                    Board.token == board.token,
+                )
             )
-        )
-        if board.token is not None and gemella is not None:
+        if gemella:
             # La stessa board sotto un altro URL: resta la riga che c'era. Se era
             # una proposta (scartata o no), incollarla vale come approvarla.
             if gemella.status in (BoardStatus.PROPOSED, BoardStatus.REJECTED):
@@ -816,9 +821,16 @@ def verify_board(ctx: Contesto) -> dict[str, Any]:
 
 
 def verifica_board(board: Board, http: HttpClient, settings: Settings) -> None:
-    """ATS, token, nome e stato di una board, a partire dal suo URL."""
+    """ATS, token, nome e stato di una board, a partire dal suo URL.
+
+    Solo se e' ancora «da verificare»: una board messa in pausa mentre il worker
+    era spento resta in pausa, perche' quella e' una scelta di Filippo.
+    """
     from .sources import SourceError, get_adapter_class
     from .sources.ats import AtsBoardAdapter, riconosci_board
+
+    if board.status != BoardStatus.TO_VERIFY:
+        return
 
     riconosciuto = riconosci_board(board.url)
     # Qui il riconoscimento che scarica la pagina (SuccessFactors su dominio
@@ -831,6 +843,7 @@ def verifica_board(board: Board, http: HttpClient, settings: Settings) -> None:
 
     board.ats_type, board.token = riconosciuto
     board.status = BoardStatus.FOLLOWED
+    board.last_error = None
     if board.company:
         return
     adapter = get_adapter_class(board.ats_type.value)(settings)
