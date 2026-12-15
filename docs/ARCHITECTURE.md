@@ -875,11 +875,10 @@ passa a ciascuno le board seguite del suo ATS.
 
 La migration è divisa in due perché il database è condiviso con il worker di Task
 Scheduler, che gira col codice che trova nella cartella principale: `2b2b9db1caf9`
-crea la tabella e copia le board senza togliere niente; la pulizia di
-`source.config` arriva in una migration a sé **dopo il merge**, quando quel worker legge
-già la tabella. Non sta nella stessa catena: un `alembic upgrade head` lanciato prima
-del merge la applicherebbe, e il worker vecchio resterebbe senza board. Il codice nuovo
-non legge più `config["boards"]`, quindi fino ad allora quelle chiavi sono solo inerti.
+crea la tabella e copia le board senza togliere niente; `6936fe16a1ee` pulisce
+`source.config` ed è stata aggiunta solo **dopo il merge**, quando quel worker leggeva
+già la tabella. Nella stessa catena fin dall'inizio, un `alembic upgrade head` lanciato
+prima del merge l'avrebbe applicata e il worker vecchio sarebbe rimasto senza board.
 
 Una board che smette di rispondere **resta seguita**: la dashboard la mostra «in
 errore» con l'ultimo messaggio e da quanti giri. Nessuna pausa automatica, perché una
