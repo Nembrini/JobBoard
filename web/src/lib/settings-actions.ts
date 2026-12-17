@@ -3,7 +3,7 @@
 import { revalidatePath } from "next/cache";
 
 import { requireApiSession } from "@/lib/dal";
-import { matchingCitySchema, saveMatchingCity } from "@/lib/matching-settings";
+import { matchingPlacesSchema, saveMatchingPlaces } from "@/lib/matching-settings";
 import { notificationSettingsSchema, saveNotificationSettings } from "@/lib/notifications";
 import { schedulerTasksSchema, saveSchedulerTasksSettings } from "@/lib/scheduler-settings";
 import { saveTrackingSettings, trackingSettingsSchema } from "@/lib/tracking-settings";
@@ -66,14 +66,14 @@ export async function salvaAttivitaPianificate(dati: unknown): Promise<Esito> {
   return { ok: true };
 }
 
-export async function salvaCitta(dati: unknown): Promise<Esito> {
+export async function salvaProvince(dati: unknown): Promise<Esito> {
   if (!(await requireApiSession())) return { ok: false, errore: "non autorizzato" };
 
-  const esito = matchingCitySchema.safeParse(dati);
+  const esito = matchingPlacesSchema.safeParse(dati);
   if (!esito.success) return { ok: false, errore: esito.error.issues[0]?.message ?? "dati non validi" };
 
   try {
-    await saveMatchingCity(esito.data);
+    await saveMatchingPlaces(esito.data);
   } catch (errore) {
     return { ok: false, errore: errore instanceof Error ? errore.message : "salvataggio fallito" };
   }

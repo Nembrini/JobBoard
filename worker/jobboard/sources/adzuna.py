@@ -77,9 +77,9 @@ class AdzunaAdapter(SourceAdapter):
                 ", ".join(skipped),
             )
 
-        # In Italia ogni parola si cerca due volte: la ricerca nazionale da sola
-        # dava a Milano un annuncio su dieci, quella in citta' da sola perderebbe i
-        # remoti.
+        # In Italia ogni parola si cerca a livello nazionale e poi una volta per
+        # provincia preferita: la ricerca nazionale da sola dava a Milano un annuncio
+        # su dieci, quella in citta' da sola perderebbe i remoti.
         yield from self.fetch_each(
             (
                 f"{country} {keyword}" + (f" ({where})" if where else ""),
@@ -87,7 +87,7 @@ class AdzunaAdapter(SourceAdapter):
             )
             for country in countries
             for keyword in query.keywords
-            for where in ((None, query.city) if country == "it" and query.city else (None,))
+            for where in ((None, *query.cities) if country == "it" else (None,))
         )
 
     def _search(

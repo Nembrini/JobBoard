@@ -30,7 +30,7 @@ from dataclasses import dataclass, replace
 
 from ..models.enums import TIER_A_ATS, AtsType, WorkMode
 from .normalize import NormalizedJob, Place, canonical_key
-from .places import city_key, in_home_area
+from .places import city_key, in_zona
 from .text import hamming, normalize_company
 
 #: Bit di differenza sotto i quali due descrizioni sono lo stesso annuncio.
@@ -178,7 +178,7 @@ def same_by_content(a: Listing, b: Listing) -> bool:
     return _both_long(a, b) and hamming(a.simhash, b.simhash) <= MAX_HAMMING_DISTANCE
 
 
-def group(jobs: Iterable[NormalizedJob], home_city: str | None = None) -> list[JobGroup]:
+def group(jobs: Iterable[NormalizedJob], provinces: Sequence[str] = ()) -> list[JobGroup]:
     """Raggruppa gli annunci di un lotto, unendo i duplicati."""
     gruppi: list[JobGroup] = []
     per_ruolo: defaultdict[str, list[JobGroup]] = defaultdict(list)
@@ -196,12 +196,12 @@ def group(jobs: Iterable[NormalizedJob], home_city: str | None = None) -> list[J
                 None,
             )
         if esistente is None:
-            esistente = JobGroup(canonical=merge([job], home_city), variants=[job])
+            esistente = JobGroup(canonical=merge([job], provinces), variants=[job])
             gruppi.append(esistente)
             per_azienda[job.company_normalized].append(esistente)
         else:
             esistente.variants.append(job)
-            esistente.canonical = merge(esistente.variants, home_city)
+            esistente.canonical = merge(esistente.variants, provinces)
 
         if ruolo and not any(g is esistente for g in stesso_ruolo):
             stesso_ruolo.append(esistente)
@@ -209,7 +209,7 @@ def group(jobs: Iterable[NormalizedJob], home_city: str | None = None) -> list[J
     return gruppi
 
 
-def merge(variants: Sequence[NormalizedJob], home_city: str | None = None) -> NormalizedJob:
+def merge(variants: Sequence[NormalizedJob], provinces: Sequence[str] = ()) -> NormalizedJob:
     """Compone la versione migliore a partire da tutte le apparizioni.
 
     Non si sceglie una variante e si buttano le altre: ognuna può avere il pezzo
@@ -219,11 +219,11 @@ def merge(variants: Sequence[NormalizedJob], home_city: str | None = None) -> No
     Link, RAL e data vengono però solo dalle varianti della **sede scelta**: il
     link di Torino accanto alla città Milano porterebbe alla candidatura sbagliata.
     """
-    variants = [_prefer_home(v, home_city) for v in variants]
+    variants = [_prefer_home(v, provinces) for v in variants]
     if len(variants) == 1:
         return variants[0]
 
-    sede = _chosen_site(variants, home_city)
+    sede = _chosen_site(variants, provinces)
     base = max(sede, key=_richness)
 
     migliore_ats = next(
@@ -261,17 +261,15 @@ def merge(variants: Sequence[NormalizedJob], home_city: str | None = None) -> No
     )
 
 
-def _is_home(job: NormalizedJob, home_city: str | None) -> bool:
-    return bool(home_city) and in_home_area(
-        home_city or "", job.country, job.city, job.location_raw
-    )
+def _is_home(job: NormalizedJob, provinces: Sequence[str]) -> bool:
+    return in_zona(provinces, job.city, job.location_raw)
 
 
-def _prefer_home(job: NormalizedJob, home_city: str | None) -> NormalizedJob:
+def _prefer_home(job: NormalizedJob, provinces: Sequence[str]) -> NormalizedJob:
     """Per un annuncio con più sedi, mette davanti quella preferita."""
-    if not home_city or not job.other_places or in_home_area(home_city, job.country, job.city):
+    if not provinces or not job.other_places or in_zona(provinces, job.city):
         return job
-    casa = next((p for p in job.other_places if in_home_area(home_city, p[2], p[0])), None)
+    casa = next((p for p in job.other_places if in_zona(provinces, p[0])), None)
     if casa is None:
         return job
     citta, regione, paese = casa
@@ -289,18 +287,20 @@ def _prefer_home(job: NormalizedJob, home_city: str | None) -> NormalizedJob:
     )
 
 
-def _chosen_site(variants: Sequence[NormalizedJob], home_city: str | None) -> list[NormalizedJob]:
+def _chosen_site(
+    variants: Sequence[NormalizedJob], provinces: Sequence[str]
+) -> list[NormalizedJob]:
     """Le varianti della sede da mostrare.
 
-    In ordine: la città preferita; un remoto, che vale ovunque e che sparirebbe
+    In ordine: una sede nelle province preferite; un remoto, che vale ovunque e che sparirebbe
     dietro una sede lontana; chi non dichiara la città, che potrebbe essere quella
     preferita; la RAL dichiarata più alta; la variante più completa.
     """
-    if casa := [v for v in variants if _is_home(v, home_city)]:
+    if casa := [v for v in variants if _is_home(v, provinces)]:
         return casa
     if remote := [v for v in variants if v.work_mode is WorkMode.REMOTE]:
         return remote
-    if home_city and (
+    if provinces and (
         mute := [
             v
             for v in variants

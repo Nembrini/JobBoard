@@ -310,9 +310,9 @@ class SearchQuery:
     max_results_per_keyword: int = 50
     posted_within_days: int = 21
     remote_only: bool = False
-    #: La citta' preferita ("Milano"), per le API che sanno cercare per luogo.
-    #: ``None`` se non e' dichiarata: la ricerca resta allora nazionale.
-    city: str | None = None
+    #: I capoluoghi delle province preferite ("Milano", "Monza", "Lecco"), per le API
+    #: che sanno cercare per luogo. Vuoto se non ce ne sono: la ricerca resta nazionale.
+    cities: tuple[str, ...] = ()
 
 
 @dataclass

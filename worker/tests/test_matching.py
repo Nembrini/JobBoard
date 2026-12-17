@@ -275,63 +275,75 @@ def test_market_filter_alone_lets_authorized_countries_through() -> None:
 
 
 def test_a_declared_city_different_from_home_is_rejected() -> None:
-    criteri = MatchCriteria(home_city="Milano")
+    criteri = MatchCriteria(provinces=("MI",))
     assert _reasons([make_job(city="Roma", location_raw="Roma")], criteri) == ["città"]
 
 
 def test_the_home_city_itself_is_never_rejected() -> None:
-    criteri = MatchCriteria(home_city="Milano")
+    criteri = MatchCriteria(provinces=("MI",))
     assert not _reasons([make_job(city="Milano")], criteri)
 
 
 def test_the_city_comparison_ignores_case_and_accents() -> None:
-    criteri = MatchCriteria(home_city="Città di Milano")
-    assert not _reasons([make_job(city="CITTA DI MILANO")], criteri)
+    criteri = MatchCriteria(provinces=("MI",))
+    assert not _reasons([make_job(city="CITTÀ DI MILANO", location_raw=None)], criteri)
 
 
 def test_a_remote_job_escapes_the_city_filter() -> None:
     """È il motivo per cui lo si guarda: un remote non ha una sede da confrontare."""
-    criteri = MatchCriteria(home_city="Milano")
+    criteri = MatchCriteria(provinces=("MI",))
     assert not _reasons([make_job(city="Roma", work_mode=WorkMode.REMOTE)], criteri)
 
 
 def test_a_job_without_a_declared_city_is_never_rejected_by_the_city_filter() -> None:
     """Come per il paese: il silenzio della fonte non è un rifiuto."""
-    criteri = MatchCriteria(home_city="Milano")
-    assert not _reasons([make_job(city=None)], criteri)
+    criteri = MatchCriteria(provinces=("MI",))
+    assert not _reasons([make_job(city=None, location_raw=None)], criteri)
 
 
 def test_the_city_filter_is_off_when_home_city_is_unknown() -> None:
-    """Il default di MatchCriteria() non ha una città: non deve inventarsi un rifiuto."""
+    """Il default di MatchCriteria() non ha province: non deve inventarsi un rifiuto."""
     assert not _reasons([make_job(city="Roma")], MatchCriteria())
 
 
 def test_the_city_filter_can_be_switched_off() -> None:
-    criteri = MatchCriteria(home_city="Milano", restrict_to_home_city=False)
+    criteri = MatchCriteria(provinces=("MI",), restrict_to_home_city=False)
     assert not _reasons([make_job(city="Roma")], criteri)
 
 
-def test_home_city_prefers_candidate_answers_over_the_profile_contact() -> None:
-    """Stesso ordine delle altre soglie: candidate_profile è il dato pensato per questo."""
-    contatto = Contact(full_name="Filippo", email="f@example.com", city="Milano")
-    profilo = make_profile(contact=contatto)
-    risposte = CandidateAnswers(full_name="Filippo", email="f@example.com", city="Torino")
-    criteri = criteria_mod._build({}, profilo, risposte)
-    assert criteri.home_city == "Torino"
+def test_saved_provinces_win_over_the_cv() -> None:
+    contatto = Contact(full_name="Filippo", email="f@example.com", city="Vimercate")
+    salvati = {"preferred_provinces": ["mi", "MB", "LC", "XX", "MB"]}
+    criteri = criteria_mod._build(salvati, make_profile(contact=contatto), None)
+    assert criteri.provinces == ("MI", "MB", "LC")
+    assert criteri.to_json()["preferred_provinces"] == ["MI", "MB", "LC"]
 
 
-def test_home_city_falls_back_to_the_profile_contact() -> None:
+def test_an_empty_list_falls_back_to_the_province_of_the_cv_city() -> None:
+    """Candidate_profile prima del CV, come per le altre soglie."""
     contatto = Contact(full_name="Filippo", email="f@example.com", city="Milano")
-    profilo = make_profile(contact=contatto)
-    criteri = criteria_mod._build({}, profilo, None)
-    assert criteri.home_city == "Milano"
+    risposte = CandidateAnswers(full_name="Filippo", email="f@example.com", city="Vimercate")
+    criteri = criteria_mod._build(
+        {"preferred_provinces": []}, make_profile(contact=contatto), risposte
+    )
+    assert criteri.provinces == ("MB",)
+    # Dedotta, non scelta: si salva vuota, così cambiando il CV cambia anche lei.
+    assert criteri.to_json()["preferred_provinces"] == []
+    assert "home_city" not in criteri.to_json()
+
+
+def test_the_old_home_city_is_read_as_its_province() -> None:
+    """La riga salvata prima delle province ha ``home_city: "Milano"``."""
+    criteri = criteria_mod._build({"home_city": "Milano"}, None, None)
+    assert criteri.provinces == ("MI",)
+    assert criteri.to_json()["preferred_provinces"] == ["MI"]
 
 
 def test_missing_home_city_is_reported_as_an_inactive_filter() -> None:
     profilo = make_profile(contact=Contact(full_name="Filippo", email="f@example.com", city=None))
     criteri = criteria_mod._build({}, profilo, None)
-    assert criteri.home_city is None
-    assert any("città" in motivo for motivo in criteri.inactive)
+    assert criteri.provinces == ()
+    assert any("province" in motivo for motivo in criteri.inactive)
 
 
 def test_excluded_contract_and_work_mode() -> None:

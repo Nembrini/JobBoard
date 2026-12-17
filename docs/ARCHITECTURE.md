@@ -1333,6 +1333,17 @@ pensato apposta per "dove vivi davvero"), poi `master_profile.contact.city` — 
 spegnibile da `restrict_to_home_city` in `settings` per chi preferisce vedere anche gli
 annunci fuori sede.
 
+**Dalla città alle province (dicembre 2026).** Una città sola non bastava: Filippo vive a
+Vimercate (MB) e lavorerebbe in sede anche a Milano e nel lecchese, mentre il filtro
+confrontava con la sola Milano, i suoi comuni erano un elenco scritto a mano e Monza e
+Brianza era esclusa per scelta. `home_city` è diventata una lista di sigle di provincia
+(`preferred_provinces`), e il confronto passa dall'elenco ISTAT dei comuni (CC BY 4.0) invece
+che dall'elenco a mano. A lista vuota vale la provincia della città del CV, e non si salva:
+cambiando il CV cambia anche lei. La riga salvata prima delle province, con `home_city`, si
+legge come la sua provincia finché la dashboard non salva la lista. Nessun raggio in km: le
+sigle bastano e non servono coordinate. Una sigla vale solo accanto a un comune che la porta,
+perché "AL", "TO", "CO" e "NO" sono anche parole, e "IT" e "IN" non sono province.
+
 **Il pool di informazioni applicante è una terza tabella, non un'estensione delle due
 esistenti.** La domanda naturale è perché non aggiungere questi fatti al `MasterProfile` o
 a `CandidateAnswers` (§9, §10). La risposta è che nessuno dei due risponde alla domanda che

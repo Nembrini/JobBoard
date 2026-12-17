@@ -28,6 +28,7 @@ from sqlalchemy.orm import Session
 from ..models import Setting
 from ..models.enums import ContractType, Seniority, WorkMode
 from ..schemas import CandidateAnswers, MasterProfile
+from .places import provincia_di, sigle_province
 
 log = logging.getLogger(__name__)
 
@@ -74,10 +75,14 @@ class MatchCriteria:
     #: Deriva da ``candidate_profile.work_authorization``.
     authorized_countries: frozenset[str] = frozenset()
 
-    #: La tua città, dedotta da ``candidate_profile.city`` o, in mancanza, da
-    #: ``master_profile.contact.city``. ``None`` se nessuna delle due la dichiara.
-    home_city: str | None = None
-    #: Se ``True`` (predefinito), un annuncio non remoto e fuori da ``home_city``
+    #: Le province preferite, per sigla ISTAT ("MI", "MB", "LC"). Quelle salvate
+    #: dalle Impostazioni; se non ce ne sono, la provincia della tua città
+    #: (``candidate_profile.city``, altrimenti ``master_profile.contact.city``).
+    provinces: tuple[str, ...] = ()
+    #: ``True`` se ``provinces`` è dedotta dalla città del CV e non scelta: allora
+    #: non si salva, così cambiando il CV cambia anche lei.
+    provinces_from_cv: bool = False
+    #: Se ``True`` (predefinito), un annuncio in sede o ibrido fuori da ``provinces``
     #: viene scartato allo Stadio 0 — vedi ``filters._city_reject`` per il perche'.
     #: Spegnibile dalle Impostazioni per chi vuole vedere anche gli annunci fuori
     #: sede senza spostare la residenza dichiarata.
@@ -133,7 +138,7 @@ class MatchCriteria:
             "seniority_tolerance": self.seniority_tolerance,
             "languages": sorted(self.languages),
             "authorized_countries": sorted(self.authorized_countries),
-            "home_city": self.home_city,
+            "preferred_provinces": [] if self.provinces_from_cv else list(self.provinces),
             "restrict_to_home_city": self.restrict_to_home_city,
             "excluded_contract_types": sorted(c.value for c in self.excluded_contract_types),
             "excluded_work_modes": sorted(m.value for m in self.excluded_work_modes),
@@ -187,7 +192,7 @@ def _build(
     lingue = _languages(salvati, profile, answers)
     autorizzati = _authorized(salvati, answers)
     livello = _seniority(salvati, profile)
-    citta = _home_city(salvati, profile, answers)
+    province, dal_cv = _provinces(salvati, profile, answers)
     restringi_citta = bool(salvati.get("restrict_to_home_city", True))
 
     inattivi: list[str] = []
@@ -203,10 +208,10 @@ def _build(
         )
     if livello is Seniority.UNKNOWN:
         inattivi.append("seniority: non deducibile dal profilo, il filtro sul livello è spento")
-    if restringi_citta and not citta:
+    if restringi_citta and not province:
         inattivi.append(
-            "città: nessuna dichiarata, il filtro sulla città dell'annuncio è spento "
-            "(compila city in candidate_profile.json o contact.city nel CV)"
+            "province: nessuna scelta e la città del CV non è un comune italiano, il filtro "
+            "sul luogo dell'annuncio è spento (sceglile nelle Impostazioni)"
         )
 
     return MatchCriteria(
@@ -216,7 +221,8 @@ def _build(
         seniority_tolerance=_int(salvati.get("seniority_tolerance"), 1),
         languages=lingue,
         authorized_countries=autorizzati,
-        home_city=citta,
+        provinces=province,
+        provinces_from_cv=dal_cv,
         restrict_to_home_city=restringi_citta,
         excluded_contract_types=frozenset(
             _enums(salvati.get("excluded_contract_types"), ContractType)
@@ -264,23 +270,35 @@ def _authorized(salvati: dict[str, Any], answers: CandidateAnswers | None) -> fr
     )
 
 
-def _home_city(
+def _provinces(
     salvati: dict[str, Any], profile: MasterProfile | None, answers: CandidateAnswers | None
-) -> str | None:
-    """La città di residenza, con lo stesso ordine di priorità delle altre soglie.
+) -> tuple[tuple[str, ...], bool]:
+    """Le province preferite e se sono dedotte dal CV.
 
-    ``candidate_profile.city`` vince su ``master_profile.contact.city`` perché è
-    il dato pensato apposta per rispondere "dove vivi davvero", mentre il
-    contatto del CV a volte riporta la città dell'ultima esperienza lavorativa
-    e non quella di residenza attuale.
+    Una sigla che l'ISTAT non conosce si ignora: la dashboard la rifiuta, ma il
+    JSONB si può scrivere anche a mano. La riga salvata prima delle province ha
+    ``home_city``: vale come la sua provincia finché la dashboard non salva la lista.
+
+    Per la riserva ``candidate_profile.city`` vince su ``master_profile.contact.city``:
+    è il dato pensato per dire dove vivi davvero, mentre il contatto del CV a volte
+    riporta la città dell'ultimo lavoro.
     """
-    if isinstance(salvata := salvati.get("home_city"), str) and salvata.strip():
-        return salvata.strip()
-    if answers and answers.city:
-        return answers.city
-    if profile and profile.contact.city:
-        return profile.contact.city
-    return None
+    valide = sigle_province()
+    scelte = (str(v).strip().upper() for v in _list(salvati.get("preferred_provinces")))
+    if salvate := tuple(dict.fromkeys(s for s in scelte if s in valide)):
+        return salvate, False
+    if "preferred_provinces" not in salvati and (
+        vecchia := provincia_di(_str(salvati.get("home_city")))
+    ):
+        return (vecchia,), False
+    for citta in (answers.city if answers else None, profile.contact.city if profile else None):
+        if sigla := provincia_di(citta):
+            return (sigla,), True
+    return (), False
+
+
+def _str(value: object) -> str | None:
+    return value if isinstance(value, str) else None
 
 
 def _seniority(salvati: dict[str, Any], profile: MasterProfile | None) -> Seniority:

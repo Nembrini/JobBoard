@@ -28,7 +28,7 @@ from ..models import Job, Match
 from ..models.enums import MatchStatus, WorkMode
 from .criteria import MatchCriteria
 from .normalize import split_location
-from .places import home_region, in_home_area, names_province
+from .places import in_zona, names_province, regioni_di
 from .text import normalize_company
 
 #: Stati che rappresentano una decisione già presa da Filippo. Rivalutarli
@@ -182,46 +182,46 @@ def _location_reject(job: Job, c: MatchCriteria) -> Rejection | None:
 
 
 def _city_reject(job: Job, c: MatchCriteria, *, remoto: bool) -> Rejection | None:
-    """Fuori dalla tua città, a meno che l'annuncio non sia remoto.
+    """Fuori dalle tue province, a meno che l'annuncio non sia remoto.
 
     La dashboard mostrava annunci sparsi su decine di città che Filippo non
     considererebbe mai per un lavoro in sede: il rumore rendeva la lista meno
     utile di un filtro più severo. A differenza del resto dello Stadio 0 — dove
     un dato mancante non esclude mai — qui l'assenza della città sulla fonte non
     esclude comunque nulla (resta la regola trasversale), ma un annuncio che
-    *dichiara* una città diversa dalla tua viene scartato per difetto: è
-    l'inverso del filtro sul paese, dov'è la lista degli ammessi a essere
-    esplicita. La provincia vale come la città (``places.in_home_area``), e un
-    annuncio che dichiara solo il paese o la regione non dichiara una città.
+    *dichiara* una città fuori dalle province preferite viene scartato per difetto:
+    è l'inverso del filtro sul paese, dov'è la lista degli ammessi a essere
+    esplicita. Un comune vale per la sua provincia (``places.in_zona``); l'ibrido
+    conta come la sede; un annuncio che dichiara solo il paese non dichiara una
+    città, e uno che dichiara solo la regione passa se la regione contiene almeno
+    una provincia preferita.
 
     Il luogo si rilegge qui, dal testo della fonte, e non ci si fida della sola
     colonna ``city``: le righe salvate con le regole vecchie portano ancora
-    "Milano MI" o "Italian Republic". Spegnibile da ``restrict_to_home_city`` per chi preferisce
-    vedere anche gli annunci fuori sede.
+    "Milano MI" o "Italian Republic". Spegnibile da ``restrict_to_home_city`` per chi
+    preferisce vedere anche gli annunci fuori sede.
     """
-    if not c.restrict_to_home_city or not c.home_city or remoto:
+    if not c.restrict_to_home_city or not c.provinces or remoto:
         return None
 
-    if in_home_area(
-        c.home_city, job.country, job.city, job.location_raw, *(job.other_cities or ())
-    ):
+    if in_zona(c.provinces, job.city, job.location_raw, *(job.other_cities or ())):
         return None
 
+    zona = ", ".join(c.provinces)
     # La colonna delle righe vecchie può contenere "Germany" o "Hybrid": la città
     # vera sta allora nel testo della fonte ("Germany - Munich").
     città, regione, _ = split_location(job.city, job.country)
     città = città or split_location(job.location_raw, job.country)[0]
     if città:
-        return Rejection(job, "città", f"{città} non è {c.home_city} e l'annuncio non è remoto")
+        return Rejection(job, "città", f"{città} non è in {zona} e l'annuncio non è remoto")
 
     for testo in (job.city, job.location_raw):
         if names_province(testo):
-            return Rejection(job, "città", f"{testo} non è {c.home_city}")
+            return Rejection(job, "città", f"{testo} non è in {zona}")
 
-    # Nessuna città: il silenzio della fonte non è un rifiuto. Una regione
-    # diversa dalla propria invece è un'affermazione, e incompatibile.
+    # Nessuna città: il silenzio della fonte non è un rifiuto. Una regione senza
+    # nessuna provincia preferita invece è un'affermazione, e incompatibile.
     regione = regione or split_location(job.location_raw, job.country)[1]
-    casa = home_region(c.home_city)
-    if regione and casa and job.country == "IT" and regione != casa:
-        return Rejection(job, "città", f"{regione} non comprende {c.home_city}")
+    if regione and job.country == "IT" and regione not in regioni_di(c.provinces):
+        return Rejection(job, "città", f"{regione} non comprende {zona}")
     return None

@@ -92,7 +92,7 @@ def ricerche_del_giorno(
     paesi: Sequence[str],
     budget: int,
     oggi: dt.date,
-    citta: str | None,
+    citta: tuple[str, ...],
 ) -> list[Ricerca]:
     """Come spendere oggi il budget: due terzi in Italia, un terzo all'estero.
 
@@ -108,11 +108,15 @@ def ricerche_del_giorno(
     if "it" not in codici:
         in_italia = 0
 
-    # Tre ricerche italiane su quattro puntano alla citta'. Quella nazionale resta
-    # perche' e' l'unica che trova i remoti italiani.
-    milanesi = _giro(parole, giorno, round(in_italia * 3 / 4)) if citta else []
-    nazionali = _giro(parole, giorno + len(milanesi), in_italia - len(milanesi))
-    piano: list[Ricerca] = [(p, "it", citta) for p in milanesi]
+    # Tre ricerche italiane su quattro puntano a un capoluogo delle province
+    # preferite, una diversa a ogni ricerca e a ogni giorno: stesso budget, nessuna
+    # provincia lasciata indietro. Quella nazionale resta perche' e' l'unica che
+    # trova i remoti italiani.
+    locali = _giro(parole, giorno, round(in_italia * 3 / 4)) if citta else []
+    nazionali = _giro(parole, giorno + len(locali), in_italia - len(locali))
+    piano: list[Ricerca] = [
+        (p, "it", citta[(giorno + i) % len(citta)]) for i, p in enumerate(locali)
+    ]
     piano += [(p, "it", None) for p in nazionali]
 
     # All'estero le parole italiane non trovano niente: ruotano solo in Italia.
@@ -158,7 +162,7 @@ class JSearchAdapter(SourceAdapter):
         inizio = http.calls
 
         for keyword, country, city in ricerche_del_giorno(
-            query.keywords, query.countries, budget, dt.date.today(), query.city
+            query.keywords, query.countries, budget, dt.date.today(), query.cities
         ):
             if http.calls - inizio >= budget:
                 log.warning(

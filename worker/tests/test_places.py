@@ -13,20 +13,22 @@ from jobboard.pipeline.criteria import MatchCriteria
 from jobboard.pipeline.dedup import Known
 from jobboard.pipeline.filters import apply_filters
 from jobboard.pipeline.ingest import _assign, _is_other_site, _site_rank, find_known
-from jobboard.pipeline.places import in_home_area
+from jobboard.pipeline.places import in_zona, provincia_di
 from tests.test_matching import make_job
 from tests.test_pipeline import _normalized, _raw
 
-MILANO = MatchCriteria(home_city="Milano")
+MILANO = MatchCriteria(provinces=("MI",))
+#: Le province di Filippo da quando vive a Vimercate.
+ZONA = MatchCriteria(provinces=("MI", "MB", "LC"))
 
 
-def _passa(location: str, country: str | None = "IT") -> bool:
+def _passa(location: str, country: str | None = "IT", criteri: MatchCriteria = MILANO) -> bool:
     """Come lo vede il filtro dopo la normalizzazione vera."""
     citta, regione, paese = norm.split_location(location, country)
     job = make_job(
         location_raw=location, city=citta, region=regione, country=paese, other_cities=[]
     )
-    return not apply_filters([job], MILANO, today=job.first_seen_at).rejected
+    return not apply_filters([job], criteri, today=job.first_seen_at).rejected
 
 
 @pytest.mark.parametrize(
@@ -94,7 +96,105 @@ def test_rows_saved_with_the_old_rules_are_repaired_by_the_filter() -> None:
 
 
 def test_mi_is_not_milano_outside_italy() -> None:
-    assert not in_home_area("Milano", "US", "Detroit MI")
+    assert not in_zona(("MI",), "Detroit MI")
+
+
+# --- province preferite --------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "luogo",
+    [
+        "Vimercate (MB)",
+        "Vimercate",
+        "Osnago, LC, IT",
+        "Osnago",
+        "Arcore MB",
+        "Monza",
+        "Monza, Lombardy, Italy",
+        "Lecco",
+        "Valmadrera (LC)",
+        "Provincia di Monza e della Brianza",
+        "Monza e Brianza",
+        "Milano MI",
+        "Lanza, Milano",
+        "Assago",
+        "Lombardia",
+        "Lombardy, Italy",
+    ],
+)
+def test_the_preferred_provinces_pass(luogo: str) -> None:
+    assert _passa(luogo, criteri=ZONA)
+
+
+@pytest.mark.parametrize(
+    "luogo",
+    ["Roma", "Roma RM", "Bergamo, BG", "Torino, Piemonte", "Lazio, Italia", "Milano Marittima, RA"],
+)
+def test_outside_the_preferred_provinces_is_rejected(luogo: str) -> None:
+    assert not _passa(luogo, criteri=ZONA)
+
+
+def test_the_reason_names_the_provinces() -> None:
+    job = make_job(city="Roma", location_raw="Roma", other_cities=[])
+    [scarto] = apply_filters([job], ZONA, today=job.first_seen_at).rejected
+    assert scarto.reason == "città: Roma non è in MI, MB, LC e l'annuncio non è remoto"
+
+
+def test_a_region_passes_only_if_it_contains_a_preferred_province() -> None:
+    roma = MatchCriteria(provinces=("RM",))
+    assert not _passa("Lombardia, Italia", criteri=roma)
+    assert _passa("Lazio, Italia", criteri=roma)
+
+
+def test_hybrid_counts_as_on_site_and_remote_always_passes() -> None:
+    for modo, scartato in (
+        (WorkMode.HYBRID, True),
+        (WorkMode.ON_SITE, True),
+        (WorkMode.REMOTE, False),
+    ):
+        job = make_job(city="Roma", location_raw="Roma", work_mode=modo, other_cities=[])
+        assert bool(apply_filters([job], ZONA, today=job.first_seen_at).rejected) is scartato
+
+
+@pytest.mark.parametrize(
+    ("province", "luogo", "atteso"),
+    [
+        # Una sigla da sola non dice niente: "Ruginello" è una frazione, non un comune.
+        (("MB",), "Ruginello MB", False),
+        (("MB",), "MB", False),
+        # IT e IN non sono province, anche accanto a un comune.
+        (("MI",), "Milano, IT", True),
+        # Gli omonimi si distinguono solo con la sigla accanto.
+        (("TO",), "Samone (TO)", True),
+        (("TO",), "Samone (TN)", False),
+        (("TN",), "Samone", True),
+        # Una sigla che il comune non porta non lo sposta di provincia.
+        (("MB",), "Vimercate (LC)", True),
+        (("LC",), "Vimercate (LC)", False),
+        # I comuni bilingui si riconoscono in tutte e due le lingue.
+        (("BZ",), "Bozen", True),
+        (("MI",), "Via Milano 12, Torino", False),
+        (("MI",), "Hinterland milanese", True),
+    ],
+)
+def test_in_zona(province: tuple[str, ...], luogo: str, atteso: bool) -> None:
+    assert in_zona(province, luogo) is atteso
+
+
+@pytest.mark.parametrize(
+    ("citta", "sigla"),
+    [
+        ("Vimercate", "MB"),
+        ("Milan", "MI"),
+        ("Città di Milano", "MI"),
+        ("Osnago", "LC"),
+        ("Atlantide", None),
+        (None, None),
+    ],
+)
+def test_provincia_di(citta: str | None, sigla: str | None) -> None:
+    assert provincia_di(citta) == sigla
 
 
 @pytest.mark.parametrize(
@@ -125,7 +225,7 @@ def _sedi(*citta: str, **altro: object) -> list[norm.NormalizedJob]:
 
 
 def test_same_job_in_many_cities_is_one_row_in_the_preferred_city() -> None:
-    gruppi = dedup.group(_sedi("Torino", "Milano", "Roma"), "Milano")
+    gruppi = dedup.group(_sedi("Torino", "Milano", "Roma"), ("MI",))
     assert len(gruppi) == 1
     scelto = gruppi[0].canonical
     assert scelto.city == "Milano"
@@ -139,12 +239,12 @@ def test_without_a_preferred_city_the_highest_stated_salary_wins() -> None:
     ricca = _normalized(
         external_id="b", location="Bologna, Italia", salary_min=40000, salary_currency="EUR"
     )
-    assert dedup.group([torino, ricca, roma], None)[0].canonical.city == "Bologna"
+    assert dedup.group([torino, ricca, roma], ())[0].canonical.city == "Bologna"
 
 
 def test_one_listing_with_many_locations_shows_the_preferred_one() -> None:
     job = _normalized(location="London, UK; Milan, Italy")
-    scelto = dedup.group([job], "Milano")[0].canonical
+    scelto = dedup.group([job], ("MI",))[0].canonical
     assert (scelto.city, scelto.other_cities, scelto.country) == ("Milano", ("London",), "IT")
 
 
@@ -155,7 +255,7 @@ def test_a_different_role_in_another_city_is_not_merged() -> None:
         _normalized(title=t, external_id=t, location=f"{c}, Italia", description=testo)
         for t, c in ((".NET Developer", "Torino"), ("React Developer", "Milano"))
     )
-    assert len(dedup.group([net, react], "Milano")) == 2
+    assert len(dedup.group([net, react], ("MI",))) == 2
 
 
 def test_undeclared_companies_are_never_merged_across_cities() -> None:
@@ -217,7 +317,7 @@ def _noto(job: norm.NormalizedJob, *, giorni: int = 1, **altro: object) -> Known
 
 
 def _cerca(job: norm.NormalizedJob, noto: Known, *ids: int) -> Known | None:
-    trovate = find_known(job, [noto], set(ids), ORA, "Milano")
+    trovate = find_known(job, [noto], set(ids), ORA, ("MI",))
     return trovate[0][1] if trovate else None
 
 
@@ -227,15 +327,15 @@ def test_the_same_title_with_another_full_text_is_another_job() -> None:
     Uniti, il secondo annuncio spariva insieme al primo, alla scadenza del primo.
     """
     uno, due = _normalized(description=LUNGO), _normalized(external_id="2", description=ALTRO)
-    assert len(dedup.group([uno, due], "Milano")) == 2
+    assert len(dedup.group([uno, due], ("MI",))) == 2
     assert _cerca(due, _noto(uno)) is None
 
 
 def test_two_groups_never_share_a_row() -> None:
     """Una riga vecchia con due annunci diversi: la riscrivevano a turno a ogni run."""
     uno, due = _normalized(description=LUNGO), _normalized(external_id="2", description=ALTRO)
-    gruppi = dedup.group([uno, due], "Milano")
-    assert len(_assign(gruppi, [{1}, {1}], [_noto(uno)], ORA, "Milano")) == 1
+    gruppi = dedup.group([uno, due], ("MI",))
+    assert len(_assign(gruppi, [{1}, {1}], [_noto(uno)], ORA, ("MI",))) == 1
 
 
 def test_anonymous_listings_match_only_on_the_same_text() -> None:
@@ -265,7 +365,7 @@ def test_an_old_application_does_not_hide_the_reopened_position() -> None:
 def _vince(nuovo: norm.NormalizedJob, vecchio: norm.NormalizedJob) -> bool:
     noto = _noto(vecchio)
     return _is_other_site(noto, nuovo, False) and (
-        _site_rank(nuovo, "Milano") > _site_rank(noto, "Milano")
+        _site_rank(nuovo, ("MI",)) > _site_rank(noto, ("MI",))
     )
 
 
@@ -286,7 +386,12 @@ def test_a_missing_city_is_not_the_same_city() -> None:
     assert _vince(remoto, torino)
     assert _vince(lombardia, torino)
     assert not _vince(torino, lombardia)
-    assert dedup.group([torino, lombardia], "Milano")[0].canonical.city is None
+    assert dedup.group([torino, lombardia], ("MI",))[0].canonical.city is None
     # Lo stesso testo dice che è lo stesso posto: la città si conosce.
     muto = _normalized(location="Italia", description=LUNGO, is_remote=False)
-    assert dedup.group([torino, muto], "Milano")[0].canonical.city == "Torino"
+    assert dedup.group([torino, muto], ("MI",))[0].canonical.city == "Torino"
+
+
+def test_the_shown_site_is_in_any_preferred_province() -> None:
+    gruppi = dedup.group(_sedi("Torino", "Vimercate", "Roma"), ("MI", "MB", "LC"))
+    assert gruppi[0].canonical.city == "Vimercate"

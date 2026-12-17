@@ -10,6 +10,7 @@ come città **non dichiarata**, non come una città diversa.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from functools import lru_cache
 
 from .text import normalize_key
@@ -34,46 +35,6 @@ _ALIAS = {
     "venice": "venezia", "padua": "padova",
 }  # fmt: skip
 
-#: Comuni della città metropolitana di Milano. Servono per "Assago" scritto da
-#: solo: con la provincia accanto basta la parola "Milano". Monza e Brianza
-#: resta fuori per scelta di Filippo.
-_COMUNI_MILANO = frozenset((
-    "abbiategrasso", "albairate", "arconate", "arese", "arluno", "assago", "baranzate",
-    "bareggio", "basiano", "basiglio", "bellinzago lombardo", "bernate ticino", "besate",
-    "binasco", "boffalora sopra ticino", "bollate", "bresso", "bubbiano", "buccinasco",
-    "buscate", "bussero", "busto garolfo", "calvignasco", "cambiago", "canegrate", "carpiano",
-    "carugate", "casarile", "casorezzo", "cassano d'adda", "cassina de' pecchi",
-    "cassina de pecchi", "cassinetta di lugagnano", "castano primo",
-    "cernusco sul naviglio", "cerro al lambro", "cerro maggiore", "cesano boscone", "cesate",
-    "cinisello balsamo", "cisliano", "cologno monzese", "colturano", "corbetta", "cormano",
-    "cornaredo", "corsico", "cuggiono", "cusago", "cusano milanino", "dairago", "dresano",
-    "gaggiano", "garbagnate milanese", "gessate", "gorgonzola", "grezzago", "gudo visconti",
-    "inveruno", "inzago", "lacchiarella", "lainate", "legnano", "liscate", "locate di triulzi",
-    "magenta", "magnago", "marcallo con casone", "masate", "mediglia", "melegnano", "melzo",
-    "mesero", "morimondo", "motta visconti", "nerviano", "nosate", "novate milanese",
-    "noviglio", "opera", "ossona", "ozzero", "paderno dugnano", "pantigliate", "parabiago",
-    "paullo", "pero",
-    "peschiera borromeo", "pessano con bornago", "pieve emanuele", "pioltello",
-    "pogliano milanese", "pozzo d'adda", "pozzuolo martesana", "pregnana milanese", "rescaldina",
-    "rho", "robecchetto con induno", "robecco sul naviglio", "rodano", "rosate", "rozzano",
-    "san colombano al lambro", "san donato milanese", "san giorgio su legnano",
-    "san giuliano milanese", "san vittore olona", "san zenone al lambro",
-    "santo stefano ticino", "sedriano", "segrate", "senago", "sesto san giovanni", "settala",
-    "settimo milanese", "solaro", "trezzano rosa", "trezzano sul naviglio", "trezzo sull'adda",
-    "tribiano", "truccazzano", "turbigo", "vanzaghello", "vanzago", "vaprio d'adda",
-    "vermezzo con zelo", "vernate", "vignate", "villa cortese", "vimodrone", "vittuone",
-    "vizzolo predabissi", "zibido san giacomo",
-    # Come si abbreviano negli annunci.
-    "cinisello", "cernusco", "cernusco s n", "san donato", "sesto s giovanni", "trezzano s n",
-))  # fmt: skip
-
-#: Luoghi che contengono la parola "Milano" e non sono Milano: la riviera
-#: romagnola e le strade di altre città ("Via Milano 12, Torino").
-_FALSI_MILANO = re.compile(
-    r"\bmilano marittima\b|\b(?:via|viale|corso|piazza|piazzale|largo) milano\b"
-)
-
-
 _PROVINCIA = re.compile(r"\b(provincia|citta metropolitana|province|metropolitan city) (di|of) ")
 
 
@@ -93,49 +54,130 @@ def city_key(city: str | None) -> str:
     return _ALIAS.get(chiave, chiave)
 
 
-# ponytail: la provincia è nota solo per Milano. Per un'altra città preferita
-# vale il solo nome: se Filippo si trasferisce, aggiungere qui i suoi comuni.
-def in_home_area(home_city: str, country: str | None, *testi: str | None) -> bool:
-    """``True`` se uno dei testi nomina la città preferita o la sua provincia."""
-    casa = city_key(home_city)
-    if not casa:
-        return False
-    nomi = _nomi_di_casa(casa)
-
-    for testo in testi:
-        # Il trattino qui separa: "Milano-Bicocca", "Torino-Milano". La lineetta
-        # va tolta prima, perché la normalizzazione ASCII fonderebbe le due parole.
-        testo = re.sub(r"[-\u2013\u2014]", " - ", testo or "")
-        chiave = normalize_key(testo)
-        if casa == "milano":
-            chiave = _FALSI_MILANO.sub(" ", chiave)
-            # "Assago MI". La sigla conta solo in maiuscolo e in Italia: MI è
-            # anche il Michigan.
-            if country == "IT" and re.search(r"\bMI\b", testo):
-                return True
-            # Il comune deve essere il pezzo intero: cercato come parola,
-            # "Magnago" prendeva "Cassano Magnago", che è in provincia di Varese.
-            pezzi = re.split(r"[,;()]|\s-\s", testo)
-            if any(normalize_key(p) in _COMUNI_MILANO for p in pezzi):
-                return True
-        if nomi.search(chiave):
-            return True
-    return False
-
-
-@lru_cache(maxsize=8)
-def _nomi_di_casa(casa: str) -> re.Pattern[str]:
-    nomi = {casa, *(alias for alias, vera in _ALIAS.items() if vera == casa)}
-    if casa == "milano":
-        nomi.add("milanese")  # "Hinterland milanese", "S. Donato Milanese"
-    return re.compile(rf"(?<![\w'-])(?:{'|'.join(map(re.escape, sorted(nomi)))})(?![\w'-])")
-
-
 def display_city(city: str) -> str:
     """Il nome italiano di una città italiana: in tabella "Milan" e "Milano" si confondono."""
     vera = _ALIAS.get(normalize_key(city))
     return vera.capitalize() if vera else city
 
 
-def home_region(home_city: str) -> str | None:
-    return "Lombardia" if city_key(home_city) == "milano" else None
+# --- province preferite (elenco ISTAT) ------------------------------------------
+# Il confronto per provincia, su ``comuni.csv`` (ISTAT, CC BY 4.0, rigenerato da
+# scripts/comuni_istat.py). Sostituisce l'elenco a mano dei comuni di Milano.
+
+_PREFISSO_PROVINCIA = re.compile(
+    r"^(?:provincia|citta metropolitana|province|metropolitan city) (?:di|of) "
+)
+#: Come gli annunci scrivono una provincia senza il suo nome ufficiale.
+_ALIAS_PROVINCE = {"monza e brianza": "MB", "monza brianza": "MB", "brianza": "MB"}
+#: Aggettivi che bastano da soli: "Hinterland milanese", "S. Donato Milanese".
+_AGGETTIVI = {"milanese": "MI"}
+_SIGLA_IN_CODA = re.compile(r"^(.*?)\s*\(?\b([A-Z]{2})\)?\s*$")
+_VIE = re.compile(r"\bmilano marittima\b|\b(?:via|viale|corso|piazza|piazzale|largo) \w+")
+
+
+def chiave_luogo(testo: str | None) -> str:
+    """Chiave di confronto di un nome di luogo: "Cassina de' Pecchi" = "Cassina de Pecchi"."""
+    return " ".join(re.findall(r"[a-z0-9]+", normalize_key((testo or "").replace("\u2019", "'"))))
+
+
+@lru_cache(maxsize=1)
+def _tabelle() -> tuple[dict[str, frozenset[str]], dict[str, tuple[str, str, str]]]:
+    """``(comune -> sigle, sigla -> (provincia, regione, capoluogo))`` dal file ISTAT."""
+    import csv
+    from pathlib import Path
+
+    comuni: dict[str, set[str]] = {}
+    province: dict[str, tuple[str, str, str]] = {}
+    with (Path(__file__).with_name("comuni.csv")).open(encoding="utf-8", newline="") as f:
+        righe = csv.DictReader((r for r in f if not r.startswith("#")), delimiter=";")
+        for r in righe:
+            for nome in (r["comune"], r["altra_lingua"]):
+                if nome:
+                    comuni.setdefault(chiave_luogo(nome), set()).add(r["sigla"])
+            vecchia = province.get(r["sigla"])
+            if vecchia is None or (r["capoluogo"] == "1" and not vecchia[2]):
+                capo = r["comune"] if r["capoluogo"] == "1" else ""
+                province[r["sigla"]] = (r["provincia"], r["regione"], capo)
+    for alias, vero in _ALIAS.items():
+        comuni.setdefault(alias, set()).update(comuni.get(vero, ()))
+    # "Cinisello", "San Donato": come si abbreviano i comuni di Milano negli annunci.
+    for corto in (
+        "cinisello",
+        "cernusco",
+        "cernusco s n",
+        "san donato",
+        "sesto s giovanni",
+        "trezzano s n",
+    ):
+        comuni.setdefault(corto, set()).add("MI")
+    return {k: frozenset(v) for k, v in comuni.items()}, province
+
+
+def sigle_province() -> frozenset[str]:
+    return frozenset(_tabelle()[1])
+
+
+def capoluogo(sigla: str) -> str | None:
+    voce = _tabelle()[1].get(sigla.upper())
+    return voce[2] if voce else None
+
+
+def regioni_di(province: Iterable[str]) -> frozenset[str]:
+    tabella = _tabelle()[1]
+    return frozenset(tabella[s][1] for s in province if s in tabella)
+
+
+def provincia_di(citta: str | None) -> str | None:
+    """La sigla di un comune ("Vimercate" -> MB). Fra omonimi, la prima in ordine."""
+    sigle = _sigle_del_pezzo(citta or "")
+    return min(sigle) if sigle else None
+
+
+def _sigle_del_pezzo(pezzo: str) -> frozenset[str]:
+    comuni, province = _tabelle()
+    chiave = _PREFISSO_PROVINCIA.sub("", chiave_luogo(pezzo))
+    chiave = chiave.removeprefix("citta di ")
+    if trovate := comuni.get(chiave):
+        return trovate
+    if chiave in _ALIAS_PROVINCE:
+        return frozenset({_ALIAS_PROVINCE[chiave]})
+    return frozenset(s for s, (nome, _, _) in province.items() if chiave_luogo(nome) == chiave)
+
+
+def in_zona(province: Iterable[str], *testi: str | None) -> bool:
+    """``True`` se un testo nomina un comune (o la provincia stessa) fra quelle preferite.
+
+    Una sigla da sola non conta mai — AL, TO, CO, NO sono anche parole, IT e IN
+    non sono province —: serve solo a scegliere fra due comuni omonimi.
+    """
+    preferite = frozenset(s.upper() for s in province)
+    if not preferite:
+        return False
+    tabella = _tabelle()[1]
+    capoluoghi = {chiave_luogo(tabella[s][2]) for s in preferite if s in tabella}
+    capoluoghi |= {a for a, v in _ALIAS.items() if v in capoluoghi}
+    capoluoghi |= {a for a, s in _AGGETTIVI.items() if s in preferite}
+    parole = (
+        re.compile(rf"\b(?:{'|'.join(map(re.escape, sorted(capoluoghi)))})\b")
+        if capoluoghi
+        else None
+    )
+
+    for testo in testi:
+        # Il trattino separa: "Milano-Bicocca". Va tolto prima della normalizzazione.
+        testo = re.sub(r"[-\u2013\u2014]", " - ", testo or "")
+        pezzi = [p.strip() for p in re.split(r"[,;()/]|\s-\s", testo)]
+        for i, pezzo in enumerate(pezzi):
+            accanto = pezzi[i + 1] if i + 1 < len(pezzi) else ""
+            if m := _SIGLA_IN_CODA.match(pezzo):
+                nome, sigla = m.groups()
+                if nome and sigla in _sigle_del_pezzo(nome):
+                    pezzo, accanto = nome, sigla
+            sigle = _sigle_del_pezzo(pezzo)
+            if accanto in sigle:
+                sigle = frozenset({accanto})
+            if sigle & preferite:
+                return True
+        if parole and parole.search(_VIE.sub(" ", chiave_luogo(testo))):
+            return True
+    return False

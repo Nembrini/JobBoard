@@ -221,7 +221,7 @@ def _giorni(quanti: int, budget: int = 6) -> list[tuple[str, str, str | None]]:
         ricerca
         for n in range(quanti)
         for ricerca in ricerche_del_giorno(
-            PAROLE, PAESI, budget, OGGI + dt.timedelta(days=n), "Milano"
+            PAROLE, PAESI, budget, OGGI + dt.timedelta(days=n), ("Milano",)
         )
     ]
 
@@ -269,19 +269,29 @@ def test_all_estero_ogni_parola_inglese_passa_in_ogni_paese() -> None:
 def test_la_proporzione_vale_per_ogni_budget(
     paesi: tuple[str, ...], budget: int, italia: int, estero: int
 ) -> None:
-    piano = ricerche_del_giorno(PAROLE, paesi, budget, OGGI, "Milano")
+    piano = ricerche_del_giorno(PAROLE, paesi, budget, OGGI, ("Milano",))
     assert sum(paese == "it" for _, paese, _ in piano) == italia
     assert sum(paese != "it" for _, paese, _ in piano) == estero
 
 
 def test_con_poche_parole_nessuna_ricerca_si_ripete() -> None:
-    piano = ricerche_del_giorno(("software developer",), PAESI, 6, OGGI, "Milano")
+    piano = ricerche_del_giorno(("software developer",), PAESI, 6, OGGI, ("Milano",))
     assert len(piano) == len(set(piano)) == 4
 
 
 def test_senza_citta_le_ricerche_italiane_sono_nazionali() -> None:
-    piano = ricerche_del_giorno(PAROLE, ("it",), 4, OGGI, None)
+    piano = ricerche_del_giorno(PAROLE, ("it",), 4, OGGI, ())
     assert [citta for _, _, citta in piano] == [None] * 4
+
+
+def test_le_province_ruotano_a_ogni_ricerca_e_a_ogni_giorno() -> None:
+    """Stesso budget di quando c'era una citta' sola: cambia solo dove si cerca."""
+    zona = ("Milano", "Monza", "Lecco")
+    oggi = ricerche_del_giorno(PAROLE, ("it",), 4, OGGI, zona)
+    domani = ricerche_del_giorno(PAROLE, ("it",), 4, OGGI + dt.timedelta(days=1), zona)
+    assert len(oggi) == 4
+    assert sorted(c for _, _, c in oggi if c) == sorted(zona)
+    assert oggi[0][2] != domani[0][2]
 
 
 def _interroga(query: SearchQuery, stati: list[int] | None = None) -> list[httpx.QueryParams]:
@@ -302,7 +312,7 @@ def _interroga(query: SearchQuery, stati: list[int] | None = None) -> list[httpx
 
 
 def test_la_ricerca_nomina_la_citta() -> None:
-    partite = _interroga(SearchQuery(PAROLE, PAESI, city="Milano"))
+    partite = _interroga(SearchQuery(PAROLE, PAESI, cities=("Milano",)))
     assert len(partite) == 6
     assert all(p["query"].endswith(" Milano") for p in partite[:3])
     assert partite[3]["query"].endswith(" in italy")

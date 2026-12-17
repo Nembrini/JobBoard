@@ -303,9 +303,14 @@ def test_adzuna_cerca_anche_in_citta_ma_solo_in_italia() -> None:
         chieste.append((request.url.path.split("/")[4], p.get("where"), p.get("distance")))
         return _adzuna()
 
-    query = SearchQuery(keywords=("a",), countries=("it", "de"), city="Milano")
+    query = SearchQuery(keywords=("a",), countries=("it", "de"), cities=("Milano", "Monza"))
     raccogli(AdzunaAdapter(SETTINGS), risponde, query)
-    assert chieste == [("it", None, None), ("it", "Milano", "20"), ("de", None, None)]
+    assert chieste == [
+        ("it", None, None),
+        ("it", "Milano", "20"),
+        ("it", "Monza", "20"),
+        ("de", None, None),
+    ]
 
 
 @pytest.mark.parametrize(

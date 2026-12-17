@@ -140,19 +140,24 @@ Due principi che il codice applica ovunque e che vanno preservati:
 Conseguenza sulle soglie: con vari criteri a 50, un annuncio davvero buono si ferma sotto
 70. Le fasce in `web/src/lib/format.ts` (60/45) sono basse di proposito.
 
-**Il filtro sulla città è l'eccezione voluta alla prima regola.** `home_city` (da
-`candidate_profile.city`, altrimenti `master_profile.contact.city`) scarta un annuncio
-**dichiarato** in una città diversa dalla tua, a meno che non sia remoto —
-`filters._city_reject`. Un annuncio che *non dichiara* la città non viene scartato (quello
-resta uguale al resto dell'imbuto), ma qui è la lista degli ammessi a essere implicita e
-non esplicita, al contrario del filtro sul paese: senza, la dashboard si riempiva di
-annunci on-site in città che non erano mai state una destinazione plausibile. Spegnibile
-da `restrict_to_home_city` in `settings` (pagina Impostazioni, sezione Città) per chi
-preferisce vederli comunque.
+**Il filtro sul luogo è l'eccezione voluta alla prima regola.** Le **province preferite**
+(`preferred_provinces` in `settings`, sigle ISTAT come MI, MB, LC; a lista vuota la provincia
+della città di `candidate_profile.city`, altrimenti di `master_profile.contact.city`) scartano
+un annuncio in sede o ibrido **dichiarato** in un comune fuori da quelle province, a meno che
+non sia remoto — `filters._city_reject`. Un annuncio che *non dichiara* la città non viene
+scartato (quello resta uguale al resto dell'imbuto); uno che dichiara solo la regione passa se
+la regione contiene almeno una provincia preferita. Qui è la lista degli ammessi a essere
+implicita e non esplicita, al contrario del filtro sul paese: senza, la dashboard si riempiva
+di annunci on-site in città che non erano mai state una destinazione plausibile. Spegnibile da
+`restrict_to_home_city` in `settings` (pagina Impostazioni, sezione «Dove lavorare in sede»).
 
-Il luogo si confronta con `pipeline/places.py`, **mai per uguaglianza**: "Milano MI", "Milan,
-Italy" e "Lanza, Milano" sono tutti Milano, la provincia vale come la città, e un paese o una
-regione da soli sono una città non dichiarata.
+Il luogo si confronta con `pipeline/places.py` (`in_zona`), **mai per uguaglianza**: un comune
+vale per la sua provincia secondo l'elenco ISTAT versionato in `pipeline/comuni.csv`
+(rigenerato da `scripts/comuni_istat.py`, che scrive anche `web/src/lib/*-istat.ts`). Una
+sigla da sola non conta mai — AL, TO, CO, NO sono anche parole —: serve solo a scegliere fra
+due comuni omonimi ("Samone (TO)"). Un paese o una regione da soli sono una città non
+dichiarata. Le stesse province guidano la ricerca: Adzuna cerca ogni capoluogo ogni giorno,
+JSearch ruota i capoluoghi sullo stesso budget.
 
 **Un annuncio vive 30 giorni dalla prima volta visto** (`ingest.expire`), poi perde i testi e
 diventa `is_active = false`. La riga resta di proposito: senza, un annuncio ancora online

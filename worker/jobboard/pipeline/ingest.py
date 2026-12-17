@@ -49,7 +49,7 @@ from . import dedup
 from .criteria import load_criteria
 from .dedup import JobGroup, Known, Listing
 from .normalize import NormalizedJob, canonical_key, job_family, normalize, split_location
-from .places import city_key, in_home_area
+from .places import capoluogo, city_key, in_zona
 from .progress import Progress, avanza, fascia
 from .text import from_signed_64, to_signed_64
 
@@ -184,7 +184,7 @@ def build_query(
         max_results_per_keyword=limit or _as_int(valori.get("max_results_per_keyword"), 50),
         posted_within_days=_as_int(valori.get("posted_within_days"), 21),
         remote_only=bool(valori.get("remote_only") or False),
-        city=load_criteria(session).home_city,
+        cities=tuple(c for s in load_criteria(session).provinces if (c := capoluogo(s))),
     )
 
 
@@ -419,7 +419,7 @@ def without_expired(
     session: Session,
     jobs: Sequence[NormalizedJob],
     sources: Sequence[Source],
-    home_city: str | None = None,
+    provinces: Sequence[str] = (),
 ) -> list[NormalizedJob]:
     """Toglie dal lotto gli annunci già scaduti.
 
@@ -452,7 +452,7 @@ def without_expired(
         if riga is not None:
             scaduto = scaduti.get(riga.job_id)
         else:
-            sede = dedup.merge([job], home_city)
+            sede = dedup.merge([job], provinces)
             scaduto = next(
                 (
                     k
@@ -486,7 +486,7 @@ def persist(
     session: Session,
     groups: Sequence[JobGroup],
     sources: Sequence[Source],
-    home_city: str | None = None,
+    provinces: Sequence[str] = (),
 ) -> tuple[Counter[str], int, int]:
     """Scrive i gruppi sul database. Ritorna (nuovi per fonte, nuovi, aggiornati)."""
     per_slug = {s.adapter: s for s in sources}
@@ -504,7 +504,7 @@ def persist(
         for g in groups
     ]
     noti = _load_known(session, [g.canonical for g in groups], set().union(*collegati))
-    trovati = _assign(groups, collegati, noti, adesso, home_city)
+    trovati = _assign(groups, collegati, noti, adesso, provinces)
 
     # Le righe da aggiornare si leggono a blocchi: una query per annuncio, con il
     # database in un altro paese, sono minuti di sola attesa di rete.
@@ -520,7 +520,7 @@ def persist(
         altra_sede = migliore = False
         if noto is not None:
             altra_sede = _is_other_site(noto, nuovo, noto.id in collegati[i])
-            migliore = altra_sede and _site_rank(nuovo, home_city) > _site_rank(noto, home_city)
+            migliore = altra_sede and _site_rank(nuovo, provinces) > _site_rank(noto, provinces)
 
         if noto is None or (migliore and _has_application(session, noto.id)):
             # Su una sede per cui ci si è già candidati non si riscrive niente:
@@ -565,7 +565,7 @@ def _assign(
     linked: Sequence[set[int]],
     known: Sequence[Known],
     now: dt.datetime,
-    home_city: str | None,
+    provinces: Sequence[str],
 ) -> dict[int, Known]:
     """A ogni gruppo la sua riga, e ogni riga a un gruppo solo.
 
@@ -582,7 +582,7 @@ def _assign(
     for i, gruppo in enumerate(groups):
         azienda = per_azienda.get(gruppo.canonical.company_normalized, [])
         altre = [per_id[j] for j in linked[i] if j in per_id and per_id[j] not in azienda]
-        candidate = find_known(gruppo.canonical, [*azienda, *altre], linked[i], now, home_city)
+        candidate = find_known(gruppo.canonical, [*azienda, *altre], linked[i], now, provinces)
         proposte += [(prova, n, i, k) for n, (prova, k) in enumerate(candidate)]
 
     trovati: dict[int, Known] = {}
@@ -599,7 +599,7 @@ def find_known(
     known: Iterable[Known],
     linked_ids: set[int],
     now: dt.datetime,
-    home_city: str | None,
+    provinces: Sequence[str],
 ) -> list[tuple[int, Known]]:
     """Le righe che possono essere questo annuncio, dalla prova più forte.
 
@@ -634,18 +634,16 @@ def find_known(
         key=lambda t: (
             t[0],
             t[1].canonical_key != job.canonical_key,
-            tuple(-x for x in _site_rank(t[1], home_city)),
+            tuple(-x for x in _site_rank(t[1], provinces)),
         ),
     )
 
 
-def _at_home(job: Listing, home_city: str | None) -> bool:
-    return bool(home_city) and in_home_area(
-        home_city or "", job.country, job.city, job.location_raw
-    )
+def _at_home(job: Listing, provinces: Sequence[str]) -> bool:
+    return in_zona(provinces, job.city, job.location_raw)
 
 
-def _site_rank(job: Listing, home_city: str | None) -> tuple[int, int, int, int]:
+def _site_rank(job: Listing, provinces: Sequence[str]) -> tuple[int, int, int, int]:
     """Quale sede mostrare, come ``dedup._chosen_site``.
 
     La preferita, poi un remoto, poi chi non dichiara la città. La RAL decide solo
@@ -654,10 +652,10 @@ def _site_rank(job: Listing, home_city: str | None) -> tuple[int, int, int, int]
     """
     ral = job.ral if isinstance(job, Known) else _stated_salary(job)
     return (
-        _at_home(job, home_city),
+        _at_home(job, provinces),
         job.work_mode is WorkMode.REMOTE,
-        bool(home_city) and not job.city,
-        0 if home_city else ral,
+        bool(provinces) and not job.city,
+        0 if provinces else ral,
     )
 
 
@@ -942,6 +940,7 @@ def ingest(
             raise SourceError(f"fonti sconosciute: {', '.join(sorted(sconosciute))}")
 
     query = build_query(session, keywords=keywords, countries=countries, limit=limit)
+    province = load_criteria(session).provinces
     report = IngestReport(batch_id=str(uuid.uuid4()), query=query, dry_run=dry_run)
 
     boards = list(session.scalars(select(Board)))
@@ -953,8 +952,8 @@ def ingest(
         # Prima la scadenza, poi la scrittura: un annuncio appena uscito non deve
         # essere unito a una riga che sta per essere svuotata.
         report.expired = expire(session, utcnow())
-        raccolti = without_expired(session, raccolti, sources, query.city)
-    report.groups = dedup.group(raccolti, query.city)
+        raccolti = without_expired(session, raccolti, sources, province)
+    report.groups = dedup.group(raccolti, province)
 
     duplicati = len(raccolti) - len(report.groups)
     for esito in report.outcomes:
@@ -965,7 +964,7 @@ def ingest(
 
     if not dry_run:
         per_fonte, report.persisted_new, report.persisted_updated = persist(
-            session, report.groups, sources, query.city
+            session, report.groups, sources, province
         )
         for esito in report.outcomes:
             esito.new = per_fonte[esito.slug]
