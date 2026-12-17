@@ -12,6 +12,41 @@ stesso registro.
 I commenti spiegano **perché**, non cosa: quasi tutti quelli presenti documentano un guasto
 già successo. Prima di rimuoverne uno, controlla che il motivo non valga ancora.
 
+## Subagenti, modelli e skill
+
+Filippo chiede che ogni richiesta venga **divisa in pezzi indipendenti, affidati a subagenti
+in parallelo**: più chiamate `Agent` nello stesso messaggio. Il thread principale pianifica,
+integra i risultati e verifica; i subagenti eseguono. Due subagenti che scrivono non toccano
+mai gli stessi file. Una domanda che si chiude con una lettura o un comando resta nel thread
+principale: un subagente riparte da zero e costerebbe più della risposta.
+
+Ogni `Agent` riceve `model` ed `effort` scelti dal tipo di lavoro:
+
+| Lavoro | `model` | `effort` |
+|---|---|---|
+| Cercare nel codice, elencare file, leggere e riassumere | `haiku` | `low` |
+| Modifiche meccaniche: rinomine, testi, formattazione, una funzione | `haiku` | `medium` |
+| Implementazione: adapter, pipeline, componenti web, test | `sonnet` | `medium` |
+| Guasti, migration, i due schemi gemelli Pydantic/Zod | `sonnet` | `high` |
+| Sicurezza (`proxy.ts`, `dal.ts`, Server Action, segreti, `.env`), revisione prima del commit, decisioni di architettura, validatore del CV | `opus` | `high` |
+
+Ogni pezzo di lavoro passa dalla skill che lo copre, nel thread principale o nel prompt del
+subagente:
+
+- **ricerca online** (API, documentazione, console di terzi): `anthropic-skills:deep-research`;
+  per una pagina sola basta l'agente `web-fetch`;
+- **frontend** (`web/`, pagine, componenti, stile): `frontend-design`;
+- **funzionalità nuova o correzione**: `superpowers:test-driven-development`, test rosso prima
+  del codice;
+- **guasto**: `superpowers:systematic-debugging`;
+- **piano a più passi**: `superpowers:writing-plans`, poi
+  `superpowers:subagent-driven-development`;
+- **prima di dire «fatto»**: `superpowers:verification-before-completion`;
+- **prima del commit**: `code-review` sul diff; se il diff tocca autenticazione, dati
+  personali o segreti, anche `security-review`;
+- **termini di dominio, `GLOSSARY.md`**: `mattpocock-skills:domain-modeling`;
+- **`CLAUDE.md`, `AGENTS.md`, prompt per altre sessioni**: `mattpocock-skills:writing-for-agents`.
+
 ## Comandi
 
 Su questa macchina la execution policy di PowerShell è `AllSigned`, che rifiuta `npm.ps1`
