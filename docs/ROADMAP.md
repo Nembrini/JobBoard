@@ -24,8 +24,9 @@ credenziali, quindi non sono automatizzabili.
 - [x] Creare un account **Vercel** e collegarlo al repository.
 - [x] Creare credenziali **Google OAuth** su Google Cloud Console (tipo "Web application"),
       con redirect URI `https://<dominio-vercel>/api/auth/callback/google`.
-- [ ] Ottenere una **API key Anthropic** su console.anthropic.com (a consumo, separata
-      dall'abbonamento Claude Code).
+- [x] Ottenere una **API key Gemini** (free tier) su [aistudio.google.com](https://aistudio.google.com).
+      Quella **Anthropic** (a consumo, separata dall'abbonamento Claude Code) serve solo con
+      `LLM_PROVIDER=anthropic`.
 - [x] Registrare le chiavi gratuite delle fonti: **Adzuna** (app id + key), **Jooble**,
       **RapidAPI** per JSearch.
 - [ ] **Iscriversi alla API JSearch su RapidAPI**, piano Basic (gratuito, ~200 chiamate
@@ -81,7 +82,7 @@ Variables del progetto Vercel. Il template è in `.env.example`.
 - [x] **2.1** Interfaccia `SourceAdapter` con registry, rate limiter e retry con backoff, tutti nel client HTTP condiviso invece che in ogni adapter
 - [x] **2.2** Adapter gratuiti: **Adzuna** (IT/DE/NL/ES/FR/UK), **Jooble**, **Arbeitnow**, **Remotive**, **RemoteOK**
 - [x] **2.3** Adapter ATS sulle company board seguite: **Greenhouse**, **Lever**, **Ashby**, **Workable**, seguite dalla pagina «Aziende» della dashboard (tabella `board`; fino a dicembre 2026 era `jobboard sources boards`)
-- [x] **2.4** Adapter **JSearch** (Google for Jobs, quindi LinkedIn/Indeed/Glassdoor), con budget giornaliero esplicito e query consumate in ordine di priorità
+- [x] **2.4** Adapter **JSearch** (Google for Jobs, quindi LinkedIn/Indeed/Glassdoor), con budget giornaliero esplicito e ricerche che ruotano di giorno in giorno
 - [x] **2.5** Normalizzazione: work_mode, seniority, tipo contratto, famiglia di ruolo, **parsing RAL multi-valuta e multi-periodo** con mensilità italiane, rilevamento lingua
 - [x] **2.6** Dedup canonico + SimHash, con fusione delle varianti: vince il link ATS, la descrizione più lunga, la RAL dichiarata e la data più vecchia
 - [x] **2.7** Tabella `run` con esito, conteggi e chiamate API per fonte
@@ -160,10 +161,9 @@ RAL attesa. Con `MATCH_THRESHOLD=65` passa un annuncio solo.
       verifica la sessione accanto ai dati. Il secondo non è ridondanza: il proxy gira
       anche sulle rotte prelevate in anticipo dal browser, quindi legge solo il cookie e
       non può interrogare il database.
-- [x] **4.2** Route handler `GET /api/matches` con filtri, ordinamento e paginazione
-      **lato Postgres**. Il primo caricamento della dashboard non ci passa: lo fa un
-      server component che legge dal database senza far fare a Next una richiesta HTTP
-      verso sé stesso.
+- [x] **4.2** Filtri, ordinamento e paginazione **lato Postgres**, letti da un server
+      component senza far fare a Next una richiesta HTTP verso sé stesso. La rotta
+      `GET /api/matches` prevista in origine è stata tolta: non la chiamava nessuno.
 - [x] **4.3** Tabella **Ruolo · Azienda · Luogo · Modalità · RAL · Tipo · Match % · Fonte ·
       Azioni**, renderizzata dal server. Niente TanStack Table: con ordinamento e filtri
       su Postgres resterebbe solo la definizione delle colonne, in cambio di una tabella
@@ -290,7 +290,8 @@ minuti, un errore resta 24 ore.
 - [x] **6.2** **Validatore anti-invenzione** (`ai/validator.py`): ogni bullet dichiara il
       `source_id` da cui viene, ogni competenza la `source`, e ogni cifra del testo
       generato deve comparire nella fonte. Le violazioni bloccano il render; la
-      rigenerazione riceve l'elenco degli errori invece di ripartire alla cieca.
+      rigenerazione riceve l'elenco degli errori invece di ripartire alla cieca. Le regole
+      oggi sono sei, vedi ARCHITECTURE.md §9.
 - [x] **6.3** Template Jinja2 ATS-safe: colonna singola, nessuna tabella, icona o
       immagine, font di sistema, heading canonici per lingua, date numeriche.
 - [x] **6.4** Render Playwright con **loop fit-a-una-pagina**: prima si taglia contenuto
@@ -337,7 +338,7 @@ di rete sostituita.
 - [x] **7.2** **Tier A**: selettori dedicati per Greenhouse / Lever / Ashby / Workable (`jobboard/apply/selectors.py`), piano di campi da `CandidateAnswers` + `MasterProfile` (`jobboard/apply/fields.py`), upload del PDF nel campo curriculum. **Non invia via API** — vedi la nota sopra
 - [x] **7.3** **Tier B**: Playwright headful sul PC (`jobboard/apply/browser.py`), autofill euristico su label e attributi (`jobboard/apply/heuristics.py`), **stop prima del submit**, candidatura a `needs_human` con screenshot salvato su disco
 - [x] **7.4** **Tier C**: nessun `apply_url` diretto — nessun browser, solo il link pronto da aprire a mano
-- [x] **7.5** Guardrail (`jobboard/apply/guardrails.py`): dry-run globale (simula, non apre un browser), cap giornaliero sulle candidature **preparate** (non spedite — è l'azione automatica da limitare), conferma esplicita alla prima candidatura verso ogni azienda nuova (dialogo in dashboard, payload `confirmed_new_company`), idempotenza sul vincolo `UNIQUE` di `application.match_id`
+- [x] **7.5** Guardrail (`jobboard/apply/guardrails.py`): dry-run globale (simula, non apre un browser), cap giornaliero sulle candidature **preparate**, fallite comprese (non spedite — è l'azione automatica da limitare), conferma esplicita alla prima candidatura verso ogni azienda nuova (dialogo in dashboard, payload `confirmed_new_company`), idempotenza sul vincolo `UNIQUE` di `application.match_id`
 - [x] **7.6** Timeline `application_event`: due voci nuove, `prepared` e `prepare_failed`, per il momento in cui il worker si ferma prima del submit; `submitted` la scrive solo `markApplicationSubmitted` in dashboard, con un click esplicito **dopo** l'invio vero nel browser
 
 **Verifica fatta:** suite worker (337 → **377 test**, i 40 nuovi senza database né
@@ -378,9 +379,9 @@ inviata" a mano dopo averla spedita davvero.
 
       **Le due attività restavano da creare a mano** — il codice era pronto, ma
       compilare due schede di Task Scheduler è un passo che si rimanda. `setup-scheduler.cmd`
-      alla radice le crea entrambe con un comando solo; resta manuale solo la spunta
-      "esegui appena possibile se un avvio pianificato viene ignorato", che `schtasks`
-      non espone da riga di comando (vedi `setup-scheduler.cmd` per il perché).
+      alla radice le crea con un comando solo, compresa la spunta "esegui appena possibile
+      se un avvio pianificato viene ignorato", che imposta via PowerShell perché `schtasks`
+      non la espone.
 
       **Il testo "PC di casa è spento" era fuorviante quando il PC era acceso** ma
       `jb work` non era mai partito: l'indicatore verifica un battito recente, non lo
@@ -392,8 +393,8 @@ inviata" a mano dopo averla spedita davvero.
       `handlers.run_pipeline` a fine matching, non da una rotta Vercel: le credenziali SMTP
       stanno solo in `worker/.env`, e a quel punto il worker ha già in memoria i `Match`
       appena valutati — nessuna chiamata HTTP verso sé stesso, nessuna sessione da
-      inventare. "Nuovo" è `MatchReport.new_job_ids` (annunci senza una riga `match`
-      precedente), non "valutato in questa run": un `--rescore` non deve rimandare la
+      inventare. "Nuovo" è `MatchReport.new_job_ids` (annunci che non avevano ancora un
+      punteggio), non "valutato in questa run": un `--rescore` non deve rimandare la
       stessa notifica. Nessuna mail se non c'è un solo annuncio nuovo sopra soglia — il
       silenzio è l'informazione corretta. Una mail non partita (SMTP giù, credenziali
       scadute) non fa fallire la run: raccolta e punteggi sono già salvi, l'errore finisce
@@ -442,13 +443,13 @@ run vere.
       candidatura (o dell'ultimo controllo) e correlate per dominio azienda o thread. Non
       scansiona la casella intera — `SEARCH SINCE` — e non conserva il corpo delle mail non
       correlate — due chiamate `BODY.PEEK` separate, la seconda solo per chi supera
-      `looks_related()` o la corrispondenza di thread (`jobboard/tracking/imap_reader.py`)
+      `select_related()` (`jobboard/tracking/imap_reader.py`); solo una prova certa cambia stato
 - [x] **9.3** Classificatore: `interview` / `rejection` / `ack` / `request_info` / `other`, che
       aggiorna lo stato con una regola deterministica nel codice
       (`tracking/classifier.py::STATUS_BY_CLASS`, `next_status`) e notifica via
       `ApplicationEvent`. **"Haiku" del piano è diventato il provider attivo** (Gemini, un
       modello dedicato `model_classify`): il perché è in `ARCHITECTURE.md` §10bis
-- [x] **9.4** Promemoria di follow-up dopo N giorni di silenzio dall'invio (non dall'ultimo
+- [x] **9.4** Promemoria di follow-up dopo N giorni di silenzio dall'ultimo contatto (non dall'ultimo
       controllo email — il perché è in `ARCHITECTURE.md` §10bis), soglia impostabile in
       `/impostazioni`, mail via lo stesso mailer del digest (`tracking/followup.py`)
 - [x] **9.5** Metriche: tasso di risposta per fonte, per fascia di punteggio, per tier, in un
@@ -524,7 +525,7 @@ suggerita: dopo una run reale, `jb costs show` deve elencare almeno una riga
 `match_scoring`; `jb costs price set gemini-3.5-flash-lite --input … --output …`
 (prezzo dalla console del provider) deve far comparire un costo in `/costi` invece
 di "n.d."; `jb backup run` deve produrre uno `.zip` in `data/backups/` apribile e
-con un CSV per ciascuna delle 14 tabelle.
+con un CSV per ogni tabella.
 
 ---
 
@@ -536,7 +537,8 @@ con un CSV per ciascuna delle 14 tabelle.
       altrimenti `master_profile.contact.city`) viene scartato con motivo `"città"`. Un
       annuncio senza città dichiarata non viene toccato — stessa regola "un dato mancante
       non esclude" del resto dello Stadio 0. Spegnibile da `restrict_to_home_city`
-      (default acceso) nella riga `settings` di tipo `matching`.
+      (default acceso) nella riga `settings` di tipo `matching`. *La città è poi diventata
+      una lista di province, vedi 14.1.*
 - [x] **11.2** Pool di informazioni applicante: tabella singleton `applicant_info`
       (migration `9c4a1e6f0b32`), schema Pydantic `jobboard.schemas.applicant_info` e il suo
       specchio Zod `web/src/lib/applicant-info.ts`, store
@@ -589,11 +591,11 @@ Lavori chiesti dopo la Fase 11, non pianificati in origine.
 - [x] **12.1** Bottone **"Rivaluta tutto"** accanto ad "Aggiorna adesso": accoda lo stesso
       `run_pipeline` con `{rescore: true}` nel payload, che `handlers.run_pipeline`
       inoltra a `run_matching()`. Fa rivalutare dalla rubrica LLM anche gli annunci già
-      arrivati allo Stadio 2 — non solo i nuovi — così un annuncio che con i criteri
+      arrivati allo Stadio 2 — non solo i nuovi, fino al tetto `stage2_top_n` — così un annuncio che con i criteri
       aggiornati (filtri, profilo) non passerebbe più i filtri duri sparisce dalla
       dashboard (`reached_stage` torna a 0) invece di restare fermo al punteggio di
-      allora. Chiede conferma prima di partire: il costo è una chiamata LLM per ogni
-      annuncio già valutato, molto più della raccolta incrementale di sempre. Il digest
+      allora. Chiede conferma prima di partire: il costo è una chiamata LLM anche per gli
+      annunci già valutati, molto più della raccolta incrementale di sempre. Il digest
       non duplica le notifiche: `MatchReport.new_job_ids` distingue già un annuncio
       davvero nuovo da uno rivalutato. Vedi ARCHITECTURE.md §7.5.
 - [x] **12.2** **Avvio automatico del worker** per entrambi i bottoni: "JobBoard -
@@ -666,8 +668,8 @@ mostrarlo — CV generato, PDF caricato, task concluso): `ai/client.py` ora logg
 nell'attesa fra un tentativo e l'altro invece di restare muto, e silenzia il WARNING
 dell'SDK che non è mai stato l'errore vero; `queue._recupera_orfani()` gira a ogni
 `run_once()` — sia dentro `serve()` sia a ogni tick di `jb work --once` — e recupera un
-task `running` da più di un'ora (`TASK_ORFANO_DOPO`) con la stessa `_fallisci` di un
-qualunque altro errore. `jb doctor` lo segnala anche prima che scatti da solo. Vedi
+task `running` da più di un'ora (`TASK_ORFANO_DOPO`; oggi 15 minuti senza segni di vita)
+con la stessa `_fallisci` di un qualunque altro errore. `jb doctor` lo segnala anche prima che scatti da solo. Vedi
 ARCHITECTURE.md, sezione "Un task `running` sopravvive al worker che lo teneva". Suite
 worker: **493 test**, `mypy --strict` e `ruff check`/`format` puliti su tutto `jobboard`.
 
@@ -725,6 +727,24 @@ questo, non per stile.
 
 ---
 
+## Fase 14 — Province preferite, board aziendali e SuccessFactors
+
+- [x] **14.1** **Province preferite** al posto della città (`preferred_provinces`,
+      `pipeline/places.py`, elenco ISTAT in `pipeline/comuni.csv`): filtro allo Stadio 0 e
+      ricerca per capoluogo su Adzuna e JSearch. Si scelgono in Impostazioni, «Dove lavorare
+      in sede». ARCHITECTURE.md §11quater e §11quinquies.
+- [x] **14.2** **Board aziendali** in una tabella `board`, aggiunte dalla pagina «Aziende»
+      incollando un URL: il task `verify_board` ne riconosce l'ATS. ARCHITECTURE.md §8bis.
+- [x] **14.3** Adapter **SuccessFactors** (feed `googlefeed.xml`), con Technoprobe come prima
+      board.
+- [x] **14.4** CI su GitHub (`.github/workflows/ci.yml`): lint, tipi e test del worker su
+      Windows, lint e tipi del web su Linux, `schema.ts` allineato ai modelli.
+
+**Verifica:** la suite del worker copre le tre funzionalità (`test_places.py`,
+`test_boards.py`, `test_successfactors.py`) senza database né rete.
+
+---
+
 ## Verifica end-to-end
 
 Al termine della Fase 8, il test completo si fa **dal telefono, con il PC acceso in
@@ -733,7 +753,7 @@ un'altra stanza**:
 1. Apri l'URL Vercel e fai login con Google. Un account diverso deve essere respinto.
 2. Verifica l'indicatore **worker online**.
 3. In `/impostazioni`, accendi il toggle "Digest email". Premi "Aggiorna adesso". Entro
-   30 s parte la run: ingest da tutte le fonti attive, dedup, scoring, riga in `run`
+   un minuto parte la run: ingest da tutte le fonti attive, dedup, scoring, riga in `run`
    (visibile in `/cronologia`), digest inviato se almeno un annuncio nuovo supera la soglia.
 4. Ordina per Match %, apri il drawer del primo risultato, controlla i gap evidenziati.
 5. Premi **Candidati**. Il worker genera il CV: verifica che il PDF sia **di una pagina**,

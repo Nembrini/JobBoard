@@ -5,10 +5,9 @@
 **Cerca lavoro mentre dormi.**
 
 Ogni giorno raccoglie annunci da più portali, li confronta con il tuo CV, li ordina per
-compatibilità — e con un click genera un CV su misura per quel singolo annuncio e invia
-la candidatura.
+compatibilità — e con un click genera un CV su misura per quel singolo annuncio e prepara
+il form di candidatura.
 
-![Stato](https://img.shields.io/badge/stato-Fase%2011%20in%20corso-blue)
 ![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)
 ![Next.js](https://img.shields.io/badge/Next.js-16-000000?logo=nextdotjs&logoColor=white)
 ![Postgres](https://img.shields.io/badge/Postgres-Supabase-3ECF8E?logo=supabase&logoColor=white)
@@ -57,7 +56,7 @@ Ogni stadio scarta il più possibile con il metodo più economico disponibile:
 
 | Stadio | Metodo | Costo | Misurato su 153 annunci |
 |---|---|---|---|
-| 0 · Filtri duri | Lingua, work authorization, seniority, luogo, città, età | zero | restano 44 |
+| 0 · Filtri duri | Lingua, work authorization, seniority, paese, provincia, età | zero | restano 44 |
 | 1 · Semantico | Embedding multilingua in locale + BM25 sulle competenze | zero | restano 40 |
 | 2 · Rubrica | Gemini Flash Lite, 6 criteri pesati | free tier | 40 chiamate, ~5 min |
 
@@ -77,7 +76,7 @@ Split: l'interfaccia sta in cloud ed è sempre raggiungibile, il lavoro pesante 
 
 ```mermaid
 flowchart TD
-    V["<b>VERCEL</b> · pubblico, sempre online<br/>Next.js 16 · Auth.js/Google · TanStack Table<br/><i>legge i match, accoda i task</i>"]
+    V["<b>VERCEL</b> · pubblico, sempre online<br/>Next.js 16 · Auth.js/Google<br/><i>legge i match, accoda i task</i>"]
     S["<b>SUPABASE</b> · region EU<br/>Postgres · Storage privato dei PDF"]
     W["<b>WORKER</b> · PC di casa, Python 3.12<br/>ingest · embedding · scoring<br/>generazione CV · candidature<br/><i>Playwright · fastembed · Gemini API</i>"]
 
@@ -90,7 +89,7 @@ flowchart TD
 ```
 
 I due lati non si parlano mai direttamente: la UI scrive un task in una coda su Postgres e
-il worker lo raccoglie entro 30 secondi (`FOR UPDATE SKIP LOCKED`).
+il worker lo raccoglie entro un minuto (`FOR UPDATE SKIP LOCKED`).
 
 **A PC spento** la dashboard resta consultabile e i task restano in coda fino al riavvio.
 La testata mostra sempre se il worker è online, così non c'è mai ambiguità.
@@ -113,20 +112,20 @@ browser che devi guardare mentre compila un form — che non può girare su un s
 
 | | Tecnologia | Perché |
 |---|---|---|
-| **Frontend** | Next.js 16, Tailwind 4, shadcn/ui, TanStack Table | Server-side per Auth.js e per non esporre mai la connection string |
-| **Worker** | Python 3.12, SQLAlchemy 2, Alembic, APScheduler | Ecosistema maturo per parsing CV, embedding e automazione browser |
+| **Frontend** | Next.js 16, Tailwind 4, shadcn/ui | Server-side per Auth.js e per non esporre mai la connection string |
+| **Worker** | Python 3.12, SQLAlchemy 2, Alembic, Task Scheduler di Windows | Ecosistema maturo per parsing CV, embedding e automazione browser |
 | **Database** | Supabase Postgres, region EU | Un solo servizio per DB *e* storage dei PDF, con signed URL nativi |
 | **Embedding** | fastembed + `multilingual-e5-small`, su CPU | Gratis, multilingua IT/EN/DE, gira senza GPU |
-| **LLM** | Gemini 2.5 Flash-Lite (scoring) · Flash (CV) | Free tier: l'imbuto tiene il volume LLM cosi' basso da starci dentro |
+| **LLM** | Gemini Flash-Lite (scoring) · Flash (CV), versioni in `config.py` | Free tier: l'imbuto tiene il volume LLM cosi' basso da starci dentro |
 | **PDF & apply** | Playwright Chromium | Una dipendenza sola per rendering PDF *e* automazione dei form |
 
 ## Stato
 
 | Fase | | Contenuto |
 |---|---|---|
-| 0 · Fondamenta | ✅ | venv, 13 tabelle su Supabase, Alembic, Next.js, shadcn, Playwright |
+| 0 · Fondamenta | ✅ | venv, schema su Supabase, Alembic, Next.js, shadcn, Playwright |
 | 1 · Profilo e CV master | ✅ | Parsing PDF/DOCX, `MasterProfile`, risposte ATS, embedding locale |
-| 2 · Ingestione | ✅ | 10 adapter, normalizzazione, parsing RAL, dedup SimHash |
+| 2 · Ingestione | ✅ | Un adapter per fonte, normalizzazione, parsing RAL, dedup SimHash |
 | 3 · Matching | ✅ | Imbuto a 3 stadi, rubrica pesata, calibrazione dei pesi |
 | 4 · Dashboard | ✅ | Auth Google, tabella, filtri, drawer — in produzione su Vercel, login verificato |
 | 5 · Ponte UI↔worker | ✅ | Coda task, heartbeat, progresso |
@@ -138,6 +137,7 @@ browser che devi guardare mentre compila un form — che non può girare su un s
 | 11 · Città e informazioni applicante | 🔸 | Filtro sulla città allo Stadio 0, pool libero di informazioni applicante (`jb info`, sezione CV) che la Fase 6 può citare in aggiunta al profilo — non ancora provato contro un Postgres e un LLM veri |
 | 12 · Rivalutazione e avvio automatico | ✅ | Bottone "Rivaluta tutto" (`--rescore` dalla dashboard), avvio/arresto automatico del worker per entrambi i bottoni con interruttore in Impostazioni — verificato su Postgres, worker e Task Scheduler veri (tre cause reali di stallo trovate e corrette: interruttore spento, attività disabilitata, e un task `running` orfano dopo un worker interrotto — recupero automatico e log durante i ritentativi in `jb work`/`jb doctor`) |
 | 13 · Attività pianificate senza finestra e interruttori dedicati | ✅ | Le tre attività di Task Scheduler non aprono più una console; ciascuna ha un interruttore proprio in Impostazioni (non solo il worker) e `jobboard doctor` segnala tutte e tre se disabilitate o spente |
+| 14 · Province, board aziendali, SuccessFactors | ✅ | Filtro e ricerca per province preferite, aziende da seguire aggiunte dalla dashboard, adapter per i siti di carriere SAP SuccessFactors |
 
 Dettaglio completo con sottofasi e criteri di verifica in **[docs/ROADMAP.md](docs/ROADMAP.md)**.
 
@@ -244,7 +244,8 @@ redirect OAuth di Google Cloud Console va aggiornato con il dominio Vercel vero
 Crea tre attività di Task Scheduler: il consumer della coda (ogni minuto), il
 trigger della raccolta giornaliera (07:00) e il backup CSV del database (03:00,
 Fase 10.3). Nessuna apre una finestra sullo schermo. Sicuro da rilanciare —
-sovrascrive, non duplica. Ognuna delle tre si accende e si spegne anche dalla
+sovrascrive, non duplica, e va rilanciato quando il file cambia. Le attività partono anche
+a batteria e scrivono i log in `data/logs/`. Ognuna delle tre si accende e si spegne anche dalla
 pagina Impostazioni della dashboard, senza toccare Task Scheduler — e
 `jobboard doctor` segnala se una risultasse disabilitata o spenta da lì.
 
@@ -271,9 +272,9 @@ jobboard gen-web-schema        # rigenera i tipi TypeScript
 │  ├─ jobboard/
 │  │  ├─ models/        SQLAlchemy — fonte di verità dello schema
 │  │  ├─ sources/       un adapter per ogni portale
-│  │  ├─ pipeline/      ingest · normalize · dedup · enrich · match
-│  │  ├─ ai/            client · embeddings · validator · prompts
-│  │  ├─ cv/            template Jinja2 · render · fit a una pagina
+│  │  ├─ pipeline/      ingest · normalize · dedup · filtri · match
+│  │  ├─ ai/            client · embeddings · rubrica · tailoring · validator · prompts
+│  │  ├─ cv/            estrazione · template Jinja2 · render · fit a una pagina
 │  │  ├─ apply/         router tier · piano campi · selettori noti · euristica · browser
 │  │  ├─ notify/        digest email di fine run
 │  │  ├─ tracking/      lettura IMAP · classificatore · promemoria di follow-up
@@ -292,8 +293,8 @@ Questo progetto li copre tramite un aggregatore che indicizza Google for Jobs, *
 scraping** — che violerebbe i loro Terms of Service con rischio concreto di ban dell'account.
 La conseguenza onesta è che si vede ciò che Google ha indicizzato, non l'intero portale.
 
-Le job board degli ATS (Greenhouse, Lever, Ashby, Workable) restano la fonte migliore: dati
-puliti, e l'unica dove l'invio automatico è documentato e previsto.
+Le job board degli ATS (Greenhouse, Lever, Ashby, Workable) e i siti di carriere SAP
+SuccessFactors restano le fonti migliori: annuncio completo, letto dove l'azienda lo pubblica.
 
 Le aziende da seguire si scelgono dalla pagina **Aziende** della dashboard: si incolla
 l'indirizzo della pagina lavora-con-noi e il worker ne riconosce l'ATS. Una pagina con un
@@ -312,6 +313,12 @@ codice, stessa regola della RAL non dichiarata in tabella.
 solo gli ultimi `BACKUP_KEEP_COUNT` (default 14). Solo su disco locale, colonne
 binarie escluse — l'embedding di profilo e annunci si ricalcola da solo al prossimo
 `jb match`. `.\setup-scheduler` lo accoda ogni notte alle 03:00.
+
+## Controlli automatici
+
+A ogni push e pull request [GitHub Actions](.github/workflows/ci.yml) esegue lint, tipi e
+test del worker su Windows, lint e tipi della dashboard su Linux, e controlla che
+`schema.ts` sia allineato ai modelli. Non usa nessun segreto.
 
 ## Sicurezza
 

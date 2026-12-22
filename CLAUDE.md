@@ -63,7 +63,7 @@ dell'intera macchina.
 ### Worker
 
 ```bash
-worker\.venv\Scripts\python.exe -m pytest -q              # 619 test, nessun database
+worker\.venv\Scripts\python.exe -m pytest -q              # tutta la suite, nessun database
 worker\.venv\Scripts\python.exe -m pytest tests/test_jsearch.py -q
 worker\.venv\Scripts\python.exe -m pytest -q -k "publisher"   # un singolo test
 worker\.venv\Scripts\ruff.exe check . --fix
@@ -75,13 +75,16 @@ I test **non toccano il database**: sono unit test su schema, parser e pipeline.
 che richiede Postgres non esiste ancora e non va aggiunto senza prima costruire la
 fixture.
 
+La CI (`.github/workflows/ci.yml`) ripete pytest, ruff (`format --check`) e mypy,
+rigenera `schema.ts` e fallisce se cambia, e in `web/` esegue lint e `tsc`.
+
 ### Pipeline, a mano
 
 ```bash
 .\jb doctor                       # configurazione, database, embedding, Playwright, Task Scheduler
-.\jb ingest --dry-run             # raccoglie e normalizza senza scrivere
+.\jb ingest --dry-run             # raccoglie e normalizza senza salvare annunci
 .\jb ingest --commit
-.\jb match --commit               # imbuto a 3 stadi; --rescore rivaluta tutto
+.\jb match --commit               # imbuto a 3 stadi; --rescore anche i già valutati, fino al tetto
 .\jb matches criteria --top-n 100 --reserved-floor 10   # tetto Stadio 2 e riserva per le fonti a budget
 .\jb work                         # consumer della coda + battito; --once per un giro solo
 .\jb work trigger                 # accoda un run_pipeline, per Task Scheduler (Fase 8.1/8.2)
@@ -100,6 +103,9 @@ fixture.
 colonna: una run è già caduta su un `external_id` più lungo della colonna dopo che il
 dry-run era passato. Quando cambia una fonte, la verifica che conta è `--commit`.
 
+**E non è gratis.** `ingest --dry-run` fa partire le chiamate delle fonti a budget, che
+restano contate; `match` senza `--commit` chiama il modello e registra il consumo.
+
 ### Schema del database
 
 I modelli SQLAlchemy in `worker/jobboard/models/` sono **l'unica fonte di verità**.
@@ -108,6 +114,8 @@ I modelli SQLAlchemy in `worker/jobboard/models/` sono **l'unica fonte di verit�
 ```bash
 # 1. modifica worker/jobboard/models/
 cd worker && .venv\Scripts\alembic.exe revision --autogenerate -m "descrizione"
+#    tabella nuova: aggiungi a mano nella migration
+#    op.execute('ALTER TABLE "x" ENABLE ROW LEVEL SECURITY'), senza policy né FORCE
 cd worker && .venv\Scripts\alembic.exe upgrade head
 .\jb gen-web-schema               # rigenera i tipi TypeScript
 ```
@@ -115,6 +123,9 @@ cd worker && .venv\Scripts\alembic.exe upgrade head
 `alembic check` segnala oggi una differenza sui vincoli CHECK degli enum: è preesistente e
 cosmetica (la migration iniziale li ha scritti con un'espressione diversa da quella che
 SQLAlchemy genera). Non è drift dei default.
+
+La RLS non la genera `--autogenerate`: senza, la Data API di Supabase esporrebbe la
+tabella. `tests/test_migrations.py` fallisce se manca.
 
 ## Architettura
 
@@ -221,7 +232,9 @@ aggiungerlo all'elenco in `sources/__init__.py`.
   annuncio letto da una board ha `publisher` «Sito aziendale». Una board che non risponde
   resta seguita e conta i giri falliti: nessuna pausa automatica.
 - JSearch è l'unica via legale verso LinkedIn/Indeed, con ~200 chiamate al mese: il budget
-  conta le richieste HTTP davvero partite, retry inclusi. La sua v5 ha cambiato endpoint,
+  (`source.daily_call_budget`) è **per giorno di Roma**, non per run, conta le richieste
+  HTTP davvero partite, retry inclusi, e il residuo si prenota in `run` con un commit prima
+  della prima chiamata. La sua v5 ha cambiato endpoint,
   forma della risposta e nomi dei campi senza preavviso; `tests/test_jsearch.py` fissa la
   forma perché il prossimo cambio rompa un test invece di una run notturna.
 
@@ -239,6 +252,10 @@ keyword, il summary, i bullet riscritti, le competenze — e nient'altro. Date, 
 titoli di studio e recapiti li copia il template dal `MasterProfile` e non entrano
 nemmeno nella richiesta: un modello che non tocca le date non può sbagliarle. Per lo
 stesso motivo l'ordine cronologico lo impone `render.py`, non il modello.
+
+**Il validatore ha sei regole** (elencate in testa a `ai/validator.py`): provenienza, cifre
+con quello che misurano, competenze, `additional_info`, nessuna tecnologia dell'annuncio
+che il profilo non ha, almeno un'esperienza. Un CV bocciato non si carica.
 
 **Un id è un'affermazione, non una prova.** Ogni bullet dichiara il `source_id` da cui
 viene e ogni competenza la sua `source`, ma il validatore non si ferma alla provenienza
@@ -279,6 +296,9 @@ nel pool — derivazione deterministica, senza chiamata LLM.
 
 ### Candidatura (`worker/jobboard/apply/`)
 
+**La finestra del browser vive in un processo figlio** (`apply/browser.py`): `jb work
+--once` finisce subito dopo aver compilato, e se la porterebbe via.
+
 **Il Tier A non invia via API.** Il piano iniziale lo prevedeva; verificato leggendo la
 documentazione ufficiale prima di scrivere il client: Greenhouse blocca il form pubblico
 con reCAPTCHA Enterprise, Lever/Ashby/Workable richiedono una chiave API che genera solo
@@ -295,15 +315,19 @@ Lo scrive un click esplicito in dashboard (`markApplicationSubmitted`, chiamata 
 davvero nel browser. Il worker porta una candidatura solo fino a `needs_human`.
 
 I guardrail (`guardrails.py`) sono decisioni pure su numeri già contati, non query: il cap
-giornaliero conta le candidature **preparate**, non quelle spedite — è l'apertura di un
-browser verso un sito di terzi l'azione automatica da limitare, non un invio che ormai non
-succede mai senza un click umano.
+giornaliero conta le candidature **preparate**, fallite comprese, non quelle spedite — è
+l'apertura di un browser verso un sito di terzi l'azione automatica da limitare, non un
+invio che ormai non succede mai senza un click umano.
 
 ### Costi LLM e backup (Fase 10, `worker/jobboard/store/llm_usage.py`, `ai/pricing.py`, `backup.py`)
 
 `llm_usage_log` prende una riga per **invocazione aggregata** (una run di matching, una
 generazione CV, ...), non per singola chiamata: sono già questi gli aggregati che pipeline e
-gestori calcolano da soli. Il prezzo per modello segue la stessa regola della RAL non
+gestori calcolano da soli. **La riga si scrive insieme a ciò che ha pagato**, non a run
+finita: il matching la aggiorna a ogni salvataggio dei punteggi, il CV la registra anche se
+bocciato o caduto. Un'esecuzione interrotta o una prova a vuoto ha speso lo stesso.
+
+Il prezzo per modello segue la stessa regola della RAL non
 dichiarata: **se non è stato impostato con `jb costs price set`, il costo è "n.d.", mai una
 stima** — nessun listino scritto a memoria nel codice, perché i modelli in `config.py`
 cambiano e un prezzo sbagliato sarebbe peggio di nessun prezzo.
@@ -330,7 +354,8 @@ scrivere codice. In particolare `middleware.ts` è diventato `proxy.ts`, `params
   `globalThis` è condiviso fra questi, il socket TCP no.
 - **Il certificato radice di Supabase è fissato** in `src/db/supabase-ca.ts`: senza,
   `pg` si collega **in chiaro**, perché la connection string di Supabase non contiene
-  `sslmode` e la catena si chiude su una CA privata assente dal trust store.
+  `sslmode` e la catena si chiude su una CA privata assente dal trust store. Il worker ne ha
+  una copia in `worker/jobboard/supabase-ca.crt` (`db.py`, `verify-full`): si cambiano insieme.
 
 ### Autenticazione a due livelli
 
@@ -350,6 +375,11 @@ descrivono lo stesso oggetto. Il profilo è una colonna JSONB e il database non 
 la forma: se le due definizioni divergono, la dashboard scrive un JSON che il worker non
 riesce più a rileggere, e l'errore arriva la sera dopo. **Toccandone una, aggiorna
 l'altra.** Il Pydantic ha `extra="forbid"`, quindi lo Zod usa `strictObject`.
+
+I limiti di lunghezza sono gli stessi nei due file (`test_profilo_gemello_zod.py` li
+confronta). I tetti `MAX_TESTO` e `MAX_VOCI` Pydantic li applica solo alla creazione
+(`context=ALLA_CREAZIONE`, che ogni nuovo punto di creazione deve passare): applicati anche
+in lettura, renderebbero illeggibile un profilo salvato prima del limite.
 
 Gli `id` delle voci sono chiavi stabili: il validatore anti-invenzione della Fase 6 le userà
 per dire *quale* voce del CV giustifica una frase di quello generato. Si assegnano alla
