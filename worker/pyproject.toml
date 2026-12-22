@@ -30,7 +30,9 @@ dependencies = [
     # --- AI ---
     # Provider di default: free tier, nessun costo. Il layer e' agnostico
     # (jobboard.ai.client), anthropic resta disponibile come alternativa.
-    "google-genai>=1.0",
+    # Sotto la 3: quella passa a un altro client HTTP, e `ai/client.py` non
+    # riconoscerebbe piu' timeout e rete caduta come errori da ritentare.
+    "google-genai>=1.0,<3",
     "anthropic>=0.42",
     "fastembed>=0.5",
     "numpy>=2.1",
