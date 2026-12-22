@@ -7,8 +7,8 @@
 
 Ogni giorno raccoglie annunci di lavoro da più portali, li confronta con il CV di
 Filippo Nembrini, li presenta in una tabella ordinata per compatibilità e — con un
-click — genera un CV su misura per quel singolo annuncio e invia la candidatura,
-automaticamente dove l'ATS lo consente e in modo assistito altrove.
+click — genera un CV su misura per quel singolo annuncio e prepara il form di
+candidatura. L'invio lo preme lui: nessun ATS offre al candidato un invio via API (§10).
 
 ```
 [1 INGEST] -> [2 NORMALIZE + DEDUP] -> [3 ENRICH] -> [4 MATCH] -> [5 DASHBOARD]
@@ -79,7 +79,7 @@ Da qui l'architettura **split**: interfaccia in cloud, lavoro pesante in locale.
 
 ```
    +------------------- VERCEL (pubblico, sempre online) -------------------+
-   |  Next.js 16 App Router · Auth.js/Google · TanStack Table               |
+   |  Next.js 16 App Router · Auth.js/Google                                |
    |  Route handlers: leggono i match, scrivono task nella coda             |
    +-------------------------------+---------------------------------------+
                                    | TLS
@@ -90,8 +90,8 @@ Da qui l'architettura **split**: interfaccia in cloud, lavoro pesante in locale.
                                    | TLS
    +-------------------------------+---------------------------------------+
    |  WORKER — PC Windows di casa (Python 3.12)                            |
-   |  APScheduler: pipeline giornaliera                                    |
-   |  Consumer della coda: genera CV, invia candidature                    |
+   |  Task Scheduler: pipeline giornaliera                                 |
+   |  Consumer della coda: genera CV, prepara candidature                  |
    |  Playwright Chromium · fastembed ONNX · Gemini API · SMTP/IMAP        |
    +-----------------------------------------------------------------------+
 ```
@@ -103,7 +103,7 @@ shortlist, scaricare CV già generati, cambiare le impostazioni.
 
 ### Cosa richiede il worker acceso
 
-La run giornaliera, la generazione di un nuovo CV, l'invio di una candidatura.
+La run giornaliera, la generazione di un nuovo CV, la preparazione di una candidatura.
 
 Premendo **Candidati** a PC spento il task resta in coda ed esegue al prossimo avvio.
 La UI mostra sempre in testata un indicatore **worker online / offline · ultimo
@@ -121,10 +121,13 @@ Coda su Postgres. Nessuna infrastruttura aggiuntiva: niente Redis, niente broker
 | 4 | Next.js | la UI fa polling sul task e mostra l'avanzamento |
 
 `FOR UPDATE SKIP LOCKED` garantisce che nessun task venga preso due volte, anche se un
-giorno ci fossero più worker in parallelo. Il worker scrive una riga `worker_heartbeat`
-ogni 30 s: è quella che alimenta l'indicatore online/offline.
+giorno ci fossero più worker in parallelo. Il worker scrive una riga `worker_heartbeat`:
+è quella che alimenta l'indicatore online/offline. **Durante un task la scrive un thread a
+parte, ogni 30 s** (`queue._battito`): fra un avanzamento e l'altro possono passare dieci
+minuti, e la dashboard dichiara offline dopo due.
 
-Latenza attesa fra click e inizio esecuzione: **entro 30 secondi**.
+Latenza attesa fra click e inizio esecuzione: **entro un minuto** con l'attività di Task
+Scheduler, entro 30 secondi con `jb work` in ascolto.
 
 ### Ritentare non è sempre giusto (Fase 5.4)
 
@@ -170,11 +173,14 @@ Due correzioni, non una:
    passa mai `tools` a `generate_content`.
 2. **`queue._recupera_orfani()`** gira a ogni `run_once()` — quindi sia dentro `serve()`
    sia a ogni tick di `jb work --once` da Task Scheduler — e rimette in coda (o fallisce,
-   secondo `attempts`, la stessa `_fallisci` di un errore qualsiasi) ogni task `running` da
-   più di **un'ora** (`TASK_ORFANO_DOPO`). La soglia è larga apposta: deve restare sopra il
-   tempo di un `run_pipeline` con `--rescore` su un database accumulato da settimane, non
-   solo sopra "un buon cinque minuti" della rubrica in un giro normale. `jb doctor` lo
-   segnala anche prima che scatti da solo.
+   secondo `attempts`, come per un errore qualsiasi) ogni task `running` che non dà segni
+   di vita da più di **15 minuti** (`TASK_ORFANO_DOPO`). Si misura da `updated_at`, che il
+   thread del battito rinnova, e non dall'inizio del task: quanto dura un lavoro non dice se
+   qualcuno lo sta facendo, e una soglia sulla durata doveva stare sopra la run più lunga —
+   un'ora in cui i bottoni restavano bloccati. Prima di toccarlo il recupero aspetta 90
+   secondi e ricontrolla: un portatile appena risvegliato ha un segno vecchio di ore e un
+   processo ancora vivo, e riprendergli il task farebbe girare due raccolte insieme.
+   `jb doctor` lo segnala anche prima che scatti da solo.
 
 ### La deduplica in coda sta nel database, non nel bottone
 
@@ -249,6 +255,21 @@ per cui `jb.cmd`/`web.cmd` restano `.cmd` e non `.ps1`. Non serve su `JobBoard -
 una ripetizione al minuto non ha un "avvio mancato" da recuperare, riparte da sola al
 minuto buono successivo.
 
+**I default di `schtasks` fanno sparire le run senza un errore.** Vietano l'avvio a
+batteria e fermano l'attività se si stacca il cavo, e concedono 72 ore a un'esecuzione
+bloccata, durante le quali i tick successivi vengono ignorati. `setup-scheduler.cmd` toglie
+il vincolo della batteria e porta il limite a 2 ore su tutte e tre; dopo una modifica al
+file va rilanciato. Allo scadere Task Scheduler ferma `wscript`, non necessariamente il
+processo figlio: per questo il worker si chiude da sé a 115 minuti e lo scrive nel log.
+
+**Un guasto notturno deve lasciare una traccia.** `run-hidden.vbs` restituisce il codice di
+uscita del comando (prima Task Scheduler segnava sempre 0), e le tre invocazioni pianificate
+scrivono in `data/logs/<attività>.log`, a rotazione e con le chiavi oscurate. Il file serve
+perché l'«ultimo esito» del worker dura un minuto, fino al tick dopo. Un file per attività:
+su Windows un file aperto da un altro processo non si può rinominare, e la rotazione
+fallirebbe. `jobboard doctor` riporta impostazioni, ultimo esito e gli errori delle ultime
+24 ore; i WARNING (una fonte caduta, il digest non partito) restano solo nel file.
+
 ### Ognuna delle tre attività ha un interruttore in `settings`, non un secondo Task Scheduler
 
 Le tre attività di Task Scheduler partono incondizionate appena `.\setup-scheduler` le ha
@@ -317,25 +338,24 @@ restano testo ASCII per lo stesso motivo per cui il resto del file scrive `e'` i
 
 ### Il digest email è un effetto di fine run, non un secondo scheduler (Fase 8.3/8.4)
 
-`GET /api/matches` porta un commento, scritto in Fase 4, che prevedeva il digest come uno
-dei suoi client. Costruendo la Fase 8.3 non ha retto: le credenziali SMTP
+La Fase 4 prevedeva il digest come client di una rotta `GET /api/matches`. Costruendo la
+Fase 8.3 il piano non ha retto: le credenziali SMTP
 (`GMAIL_ADDRESS`/`GMAIL_APP_PASSWORD`) stanno solo in `worker/.env`, non nelle Environment
 Variables di Vercel — coerente con la regola generale che il worker porta segreti e
-comportamento, il database porta i dati. Farebbe quindi il worker a chiamare quella rotta,
+comportamento, il database porta i dati. Toccava quindi al worker chiamare quella rotta,
 ma da un processo Python senza cookie di sessione Auth.js non c'è modo di superare
 `requireApiSession()`, e aggiungere una seconda via d'accesso (una chiave di servizio, per
 esempio) solo per questo sarebbe una superficie di autenticazione in più per un'esigenza
 che non la richiede affatto: a fine `run_matching()` il worker ha già in memoria, nello
 stesso processo, esattamente i `Match` appena valutati. Il digest (`jobboard.notify`) li
-legge da lì.
+legge da lì. La rotta, rimasta senza client, è stata poi tolta.
 
-**"Nuovo" è `new_job_ids`, non "valutato in questa run".** `pipeline.match.persist()`
-confronta gli id degli annunci valutati con quelli che avevano già una riga `match` prima
-del salvataggio corrente, calcolato una sola volta prima dei tre cicli di scrittura che
-altrimenti lo confonderebbero (`_new_scored_ids`, testato senza sessione come `_row` e
-`_write_stage1`). Senza questa distinzione un `jb match --rescore` — che ripassa dalla
-rubrica anche gli annunci già visti — spedirebbe una seconda notifica identica alla prima
-per lo stesso annuncio.
+**"Nuovo" è `new_job_ids`, non "valutato in questa run".** È nuovo chi **non aveva ancora
+un punteggio** prima di questo salvataggio (`pipeline.match._new_scored_ids`, letto prima
+di scrivere il punteggio nelle righe). La riga `match` non basta come criterio: nasce già
+allo Stadio 0, e chi ieri era rimasto fuori dai finalisti e oggi viene valutato risultava
+già visto, quindi il digest taceva. Senza la distinzione, invece, un `jb match --rescore`
+spedirebbe una seconda notifica identica alla prima per lo stesso annuncio.
 
 **Attivazione, soglia e orario vivono in `settings`**, chiave `"notifications"`, stesso
 pattern di `pipeline.criteria` (chiave `"matching"`) e `pipeline.ingest` (chiave
@@ -359,11 +379,11 @@ questo diventa una frizione vera, è il punto in cui `apscheduler` — già dich
 
 **Una mail non partita non fa fallire la run.** `handlers.run_pipeline` chiama
 `notify.digest.send_digest` fuori dal blocco che può sollevare `TaskError`: raccolta e
-punteggi sono già salvati a quel punto, e un `MailError` (SMTP giù, credenziali scadute)
-diventa un avviso registrato in `task.result` (`notifica_errore`), non un tentativo che
-rifarebbe daccapo raccolta e quaranta chiamate LLM per un problema che riguarda solo
-l'ultimo passo. Stesso principio di `MatchReport.errors` per gli annunci che lo Stadio 2
-non riesce a valutare.
+punteggi sono già salvati a quel punto, e qualunque eccezione (SMTP giù, credenziali
+scadute, un errore non previsto) diventa un avviso registrato in `task.result`
+(`notifica_errore`), non un tentativo che rifarebbe daccapo raccolta e chiamate JSearch per
+un problema che riguarda solo l'ultimo passo. Stesso principio di `MatchReport.errors` per
+gli annunci che lo Stadio 2 non riesce a valutare.
 
 ## 5. Scelte tecniche e motivazioni
 
@@ -398,6 +418,19 @@ facendo fallire query che in locale funzionano.
 > risoluzione DNS fallisce prima ancora di tentare la connessione. Il session pooler ha
 > record A regolari e offre le stesse garanzie di sessione, quindi è la scelta corretta
 > anche a prescindere.
+
+**TLS verificato anche dal worker.** La connection string non contiene `sslmode` e il default
+di libpq è `prefer`: accetta qualunque certificato e, se il server rifiuta TLS, passa in
+chiaro senza dirlo. `db.argomenti_tls` impone `verify-full` verso gli host Supabase con la
+radice di `worker/jobboard/supabase-ca.crt`, la stessa del lato web (§11), a meno che l'URL
+non dichiari già `sslmode`.
+
+**Row Level Security su tutte le tabelle, senza policy.** Supabase espone lo schema `public`
+con la sua Data API, raggiungibile con la chiave `anon`; il codice non la usa. Senza policy
+nessun ruolo passa tranne il proprietario delle tabelle, perché non c'è `FORCE`: worker e web
+devono quindi collegarsi con quel ruolo, o leggerebbero tabelle vuote. Alembic non genera la
+RLS: la abilita a mano la migration che crea la tabella, e `tests/test_migrations.py` lo
+impone.
 
 ### Python 3.12 nel worker, non 3.14
 
@@ -452,8 +485,15 @@ Quel volume entra nel **free tier di Google AI Studio**, che è il default:
 
 | Modello | Uso | Perché |
 |---|---|---|
-| `gemini-2.5-flash-lite` | estrazione requisiti dalla JD, rubrica di scoring | alto volume, il modello più economico che regge un'estrazione strutturata |
-| `gemini-2.5-flash` | riscrittura del CV | basso volume: qui si usa il modello migliore che il free tier consente |
+| `gemini-3.5-flash-lite` | estrazione requisiti dalla JD, rubrica di scoring, classificazione delle mail | alto volume, il modello più economico che regge un'estrazione strutturata |
+| `gemini-3.6-flash` | riscrittura del CV | basso volume: qui si usa il modello migliore che il free tier consente |
+
+I nomi stanno in `config.py` e si cambiano da `.env`. La serie 2.5, scelta all'inizio,
+rispondeva `404 no longer available to new users`: un nome di modello si verifica con una
+chiamata vera. Ogni chiamata ha un timeout di 120 s (stimato, non misurato): senza, l'SDK
+aspetta per sempre e una connessione muta ferma la coda. `google-genai` è limitata sotto la
+3 in `pyproject.toml`: la 3 passa a un altro client HTTP, e timeout e rete caduta non
+risulterebbero più errori da ritentare.
 
 `LLM_PROVIDER` accetta anche `anthropic` e `ollama`. Il layer in `jobboard/ai/client.py`
 espone una sola interfaccia, quindi cambiare fornitore è una variabile in `.env` e non
@@ -533,8 +573,8 @@ raccolti:
 ```
 STADIO 0 — FILTRI DURI          (costo zero)                     153 -> 44
   esclude: lingua non parlata, work authorization mancante, seniority fuori
-  range +/-1, location fuori dai mercati scelti, citta' diversa da quella del
-  candidato (se non remoto), contratto escluso, azienda in blocklist, annuncio
+  range +/-1, location fuori dai mercati scelti, comune fuori dalle province
+  preferite (se non remoto), contratto escluso, azienda in blocklist, annuncio
   troppo vecchio, gia' visto o gia' candidato
   scarti misurati: livello 85, eta' 21, paese 3
 
@@ -594,14 +634,14 @@ mai" appena sopra: qui è la lista degli ammessi a essere implicita e non esplic
 
 #### La seniority si deduce, e si può sovrascrivere
 
-Il livello di Filippo viene dai mesi di esperienza del `master_profile`, contando **una
+Il livello del candidato viene dai mesi di esperienza del `master_profile`, contando **una
 sola volta i periodi sovrapposti**: iniziare il lavoro nuovo prima di chiudere il vecchio
 è normale, e sommare le durate una per una promuoverebbe un junior a senior sulla carta.
 Il valore dedotto finisce nella riga `settings` e da lì è modificabile: il mercato non
 ragiona solo in mesi.
 
 Sui dati reali questo filtro è il più selettivo dei sei — 85 scarti su 153 — e sono tutti
-titoli *Senior*, *Staff* o *Lead*, cioè fuori portata per chi ha due anni di esperienza.
+titoli *Senior*, *Staff* o *Lead*, cioè fuori portata per chi ha pochi anni di esperienza.
 
 ### 7.2 Stadio 1 — perché è ibrido e non solo embedding
 
@@ -711,7 +751,11 @@ tornare 429 tutte le altre. La run dura due minuti in più, che per un processo 
 non è un costo.
 
 Un annuncio su cui la chiamata fallisce viene registrato in `report.errors` e la run
-prosegue: gli altri trentanove non devono pagare per uno.
+prosegue: gli altri non devono pagare per uno. `ai/client.py` traduce in `LLMError` anche le
+risposte malformate e gli errori di rete, così una sola risposta rotta non annulla il giro.
+
+**I punteggi si salvano ogni 10** (`SAVE_EVERY`), insieme al consumo che li ha pagati:
+tenuti in memoria fino in fondo, una run caduta li faceva ripagare tutti.
 
 #### La riserva per le fonti a budget
 
@@ -767,9 +811,10 @@ d'accordo, il messaggio lo dice e i pesi vanno lasciati stare.
 
 `filters.candidates()` esclude di default chi ha già `reached_stage >= 2` (vedi 7.3): un
 cambio di filtri, criteri o `MasterProfile` non tocca gli annunci già valutati finché
-qualcuno non rilancia `jb match --rescore` — che ripassa dalla rubrica **tutto** l'attivo,
-non solo l'arretrato. Prima di questa fase quel "qualcuno" doveva aprire un terminale sul
-PC del worker; il bottone "Aggiorna adesso" della dashboard accodava sempre un
+qualcuno non rilancia `jb match --rescore` — che rimette in gara **tutto** l'attivo,
+non solo l'arretrato, fino al tetto `stage2_top_n`: chi resta oltre tiene il punteggio di
+prima, e l'esito dice quanti sono. Prima di questa fase quel "qualcuno" doveva aprire un
+terminale sul PC del worker; il bottone "Aggiorna adesso" della dashboard accodava sempre un
 `run_pipeline` senza quell'opzione.
 
 "Rivaluta tutto" è lo stesso bottone con un payload in più: `handlers.run_pipeline` legge
@@ -778,17 +823,23 @@ task o un secondo gestore — `run_pipeline` resta uno, la deduplica di `enqueue
 tipo *e* payload) distingue da sola una richiesta normale da una con rescore, e le due non
 si scavalcano: il worker le lavora in coda, mai insieme. Il bottone chiede conferma con un
 `window.confirm` prima di accodare, perché il costo è reale e non ovvio dal solo testo:
-una chiamata LLM per ogni annuncio già valutato, non solo per i nuovi.
+una chiamata LLM anche per gli annunci già valutati, fino al tetto.
 
 **Il digest non duplica in nessuno dei due casi.** `MatchReport.new_job_ids` — annunci
-senza una riga `match` prima del salvataggio corrente — è già la distinzione che serve
-(vedi Fase 8.3 in ROADMAP.md): un annuncio rivalutato da `--rescore` non è "nuovo" anche
-se il suo punteggio è cambiato, quindi non genera una seconda notifica per lo stesso
-annuncio.
+senza punteggio prima di questa run — è già la distinzione che serve (vedi §4): un annuncio
+rivalutato da `--rescore` non è "nuovo" anche se il suo punteggio è cambiato, quindi non
+genera una seconda notifica per lo stesso annuncio.
 
 ## 8. Deduplicazione
 
 Chiave canonica: `normalize(company) + normalize(title) + normalize(city)`.
+
+Nel titolo C++, C# e F# si scrivono per esteso (`cpp`, `csharp`, `fsharp`): la
+normalizzazione toglie i simboli, e nella stessa azienda «C# Developer» nascondeva «C++
+Developer». Chi cambia queste regole scrive anche la migration che ricalcola
+`job.canonical_key`, o gli annunci già noti tornano come nuovi. Se azienda e ruolo, o la
+città, superano il loro spazio in colonna diventano un hash, ciascuno per conto suo:
+troncare farebbe collidere annunci diversi.
 
 In caso di collisione si confronta il **SimHash** della description a 64 bit, con soglia
 di 10 bit di distanza di Hamming — l'85% di somiglianza. Due testi indipendenti ne
@@ -808,7 +859,7 @@ ATS ha la descrizione completa e il link al form vero.
 
 | Campo | Chi vince |
 |---|---|
-| `apply_url`, `ats_*` | La variante con ATS di Tier A — è l'unica che abilita l'invio automatico |
+| `apply_url`, `ats_*` | La variante con ATS di Tier A — è quella con il form a selettori dedicati |
 | `description` | La più lunga: Jooble dà due righe, Lever l'annuncio intero |
 | RAL | La prima che la dichiara davvero |
 | `posted_at` | La **più vecchia**: gli aggregatori riportano quando hanno indicizzato, non quando l'annuncio è uscito |
@@ -823,15 +874,15 @@ composti tedeschi, ventidue annunci già in tabella continuavano a non avere fam
 
 ## 8bis. Le fonti
 
-Dieci adapter dietro la stessa interfaccia. Rate limiting e retry stanno nel client HTTP
-condiviso: sono errori che si fanno una volta per fonte, e con dieci fonti diventano
-dieci occasioni di farli.
+Undici adapter dietro la stessa interfaccia. Rate limiting e retry stanno nel client HTTP
+condiviso: sono errori che si fanno una volta per fonte, e con undici fonti diventano
+undici occasioni di farli.
 
 | Fonte | Chiave | Copre | Note |
 |---|---|---|---|
 | Adzuna | gratuita | IT, DE, NL, ES, FR, UK | La più importante per il mercato italiano on-site |
 | Jooble | gratuita | multi-paese | Restituisce un **estratto**, non la descrizione: è una fonte di segnalazione |
-| JSearch | RapidAPI | LinkedIn, Indeed, Glassdoor | ~6 chiamate al giorno: budget esplicito, query in ordine di priorità |
+| JSearch | RapidAPI | LinkedIn, Indeed, Glassdoor | ~6 chiamate al giorno: budget esplicito, ricerche che ruotano |
 | Arbeitnow | nessuna | Germania + remote | Board intera, filtrata in locale |
 | Remotive | nessuna | remote worldwide | Tre chiamate per categoria, filtro in locale |
 | RemoteOK | nessuna | remote worldwide | I ToS chiedono di citare la fonte e linkare l'annuncio |
@@ -845,6 +896,18 @@ Tre trappole trovate provandole, tutte silenziose:
    diventa un annuncio "da 0 €" ordinato in fondo come se la cifra fosse dichiarata.
 3. **Greenhouse e Arbeitnow restituiscono l'HTML con le entità già codificate**: senza
    `unescape` la descrizione è un muro di `&lt;p&gt;`.
+
+### Il budget è del giorno, non della run
+
+`source.daily_call_budget` vale per la giornata di Roma, fra tutte le run: contato per
+esecuzione, ogni raccolta a mano e ogni ritentativo lo rispendevano intero, e le chiamate al
+mese sono circa 200. La raccolta somma le `run.api_calls` di oggi, **prenota** il residuo in
+una riga `run` e fa commit prima della prima richiesta, con un lock sulla riga della fonte;
+a fine giro scrive le chiamate partite davvero. Una riga scritta alla fine si perdeva con il
+rollback della run fallita. Vale anche per `jb ingest --dry-run`, perché le chiamate partono
+lo stesso. Le ricerche del giorno ruotano su parole, paesi e città
+(`jsearch.ricerche_del_giorno`): sempre le prime dell'elenco vuol dire non cercare mai le
+altre.
 
 ### Una RAL annua di 28 euro (dicembre 2026)
 
@@ -1026,14 +1089,24 @@ verifica quindi tre cose diverse, tutte deterministiche:
 1. **la provenienza esiste** — e appartiene all'esperienza sotto cui il bullet è stato
    messo. Un bullet vero sotto il datore di lavoro sbagliato è comunque falso;
 2. **le cifre risalgono alla fonte** — ogni numero del testo generato deve comparire nel
-   bullet di partenza. È la regola che conta di più: un numero falso su un CV è l'unico
-   errore che in un colloquio non si recupera;
+   testo di partenza e misurare la stessa cosa: percentuali, fattori e unità di tempo hanno
+   un tipo, perché col solo valore un «20%» si giustificava con «venti minuti». È la regola
+   che conta di più: un numero falso su un CV è l'unico errore che in un colloquio non si
+   recupera;
 3. **le competenze risalgono al profilo**.
 
 Una quarta regola, aggiunta in Fase 11, applica la stessa identità di controllo (1+2) a
 `additional_info` — le voci scelte dal pool di informazioni applicante, un elenco separato
 dal `MasterProfile`. Il perché di un pool a sé, e non un'estensione del profilo o delle
 risposte ai form, è in §11quater.
+
+La quinta: **le tecnologie dell'annuncio non si prendono in prestito.** Una voce dello stack
+richiesto che il profilo non cita non può comparire in nessun testo del CV, qualunque fonte
+dichiari: la regola 3 guarda la provenienza dichiarata, e un nome infilato nella prosa non
+ne ha. La sesta: se il profilo ha esperienze, il CV ne porta almeno una.
+
+Il validatore non vede ciò che non è un numero né una tecnologia dell'annuncio, un ruolo
+gonfiato per esempio: l'approvazione del CV resta una lettura vera.
 
 ### Due falsi positivi che avrebbero reso inutile il validatore
 
@@ -1077,8 +1150,8 @@ Due dettagli che l'esecuzione ha imposto:
   di testo sull'ultima pagina, e si chiede un taglio proporzionato. Sotto il 6% non si
   chiama nemmeno il modello: si stringe e basta;
 - **ogni compressione ripassa dal validatore.** Una riscrittura è una generazione, e una
-  generazione può inventare. Se una compressione introduce una violazione si scarta *lei*,
-  non il documento, e si tiene la versione approvata prima.
+  generazione può inventare. Se una compressione introduce una violazione, o la chiamata
+  fallisce, si scarta *lei*, non il documento, e si tiene la versione approvata prima.
 
 ## 10. Router della candidatura
 
@@ -1137,14 +1210,32 @@ nessun codice del worker: lo scrive un click nella dashboard (`markApplicationSu
 worker porta una candidatura solo fino a `needs_human` — due nuovi eventi,
 `prepared` e `prepare_failed`, segnano se ci è arrivato o no.
 
+L'approvazione vale per il PDF che è stato letto: rigenerare riporta la candidatura a
+`cv_ready`, approvare da una scheda con il documento vecchio viene rifiutato, e dall'invio in
+poi il CV non si rigenera, perché sovrascriverebbe la copia di quello spedito.
+
+### La finestra del browser vive in un processo a parte
+
+Task Scheduler lancia `jb work --once`, che finisce un attimo dopo aver compilato il form e
+si portava via il browser; con `jb work` sempre acceso succedeva l'opposto: Playwright, mai
+fermato, faceva fallire la candidatura successiva e i PDF dei CV. `prepare_application`
+avvia quindi `apply/browser.py` come processo figlio, ne aspetta l'esito e ritorna; il
+figlio resta vivo finché la finestra è aperta.
+
+**Lì si aprono siti di terzi**, su un PC che ha accanto il `.env` e i CV. Chromium parte con
+la sandbox accesa, che Playwright di suo spegne, e apre solo link `http` e `https`: il link
+viene da un annuncio scritto da altri, e Chromium apre anche `file://`.
+
 ### Guardrail non negoziabili
 
 - **dry-run globale** attivo al primo avvio: nessun browser si apre, la
   preparazione è simulata
 - **cap giornaliero** configurabile, default 10 candidature **preparate** al
-  giorno (non spedite: è l'apertura di un browser verso un sito di terzi
-  l'azione automatica da limitare)
-- **conferma esplicita** alla prima candidatura verso ogni nuova azienda
+  giorno, fallite comprese (non spedite: è l'apertura di un browser verso un sito
+  di terzi l'azione automatica da limitare)
+- **conferma esplicita** alla prima candidatura verso ogni nuova azienda, cioè
+  finché nessuna è stata spedita o ha avuto il form aperto davvero: un CV mai
+  inviato, una prova a vuoto e il Tier C non contano
 - **idempotenza**: lo stesso annuncio non può partire due volte (`match_id`
   è `UNIQUE` su `application`)
 - **nessun aggiramento** di CAPTCHA o sistemi anti-bot — il vincolo che ha
@@ -1168,21 +1259,22 @@ dichiarate:
    dall'ultimo controllo (`last_email_checked_at`), mai dall'inizio della casella.
 2. **Il corpo si scarica solo per chi supera la correlazione.** Due chiamate IMAP
    separate — `BODY.PEEK[HEADER...]` per gli header, `BODY.PEEK[]` per il corpo — e la
-   seconda parte solo per i messaggi che `looks_related()` (o la corrispondenza di
-   thread, sotto) ha già giudicato pertinenti. `PEEK` in entrambe, così nessuna mail
-   viene marcata come letta dal passaggio del worker.
+   seconda parte solo per i messaggi che `select_related()` ha già giudicato pertinenti.
+   `PEEK` in entrambe, così nessuna mail viene marcata come letta dal passaggio del worker.
 
-**La correlazione è un'euristica lessicale, non una certezza**, e questo è un limite
-noto, non un difetto nascosto: i token del nome azienda normalizzato
-(`job.company_normalized`, la stessa chiave della dedup della Fase 2) devono comparire
-nel mittente o nell'oggetto. Da sola non basta — un recruiter risponde spesso da un
-indirizzo Gmail personale che non contiene il nome dell'azienda da nessuna parte —
-quindi si aggiunge la correlazione **per thread**: una mail il cui `In-Reply-To`/
-`References` cita un `Message-ID` già classificato per quella candidatura resta
-correlata anche quando il mittente cambia. Quello che l'euristica lascia fuori (falsi
-negativi) è il motivo per cui la Fase 9.1 rende gli stati **modificabili a mano** dalla
-pagina Candidature: non serve che il worker riconosca tutto, serve che correggerlo
-costi dieci secondi.
+SMTP e IMAP verificano il certificato del server: il default di `imaplib` non lo fa, e chi
+si mette in mezzo riceverebbe la App Password.
+
+**La correlazione pesa le prove** (`imap_reader.Evidence`), perché un rifiuto attribuito
+alla candidatura sbagliata è peggio di uno non attribuito: chiude una candidatura viva e
+spegne il suo promemoria. In ordine di forza: risposta a un thread già attribuito, dominio
+dell'azienda, nome per intero, un pezzo del nome o un nome che è anche una parola comune.
+Si confrontano parole intere: cercato come sottostringa, «Reply» compariva in ogni
+`noreply@`. **Cambia stato solo una prova certa.** Una prova debole, o due candidature che
+né la mail né il titolo del ruolo distinguono, lasciano un evento «Abbinamento incerto»,
+mostrato nella pagina Candidature, e lo stato com'è. Anche le candidature già chiuse restano
+fra le rivali: senza, una mail su di loro sembrerebbe riguardare l'unica ancora aperta.
+Quello che sfugge è il motivo per cui gli stati si correggono **a mano** dalla stessa pagina.
 
 ### Il classificatore usa il provider attivo, non "Haiku" alla lettera
 
@@ -1217,16 +1309,19 @@ Il bottone **"Controlla posta adesso"** nella pagina Candidature accoda lo stess
 aspettare la run notturna — stessa relazione fra "Aggiorna adesso" e la raccolta
 automatica della Fase 5.5/8.1.
 
-### Il silenzio si misura da quando la candidatura è partita, non dall'ultimo controllo
+### Il silenzio si misura dall'ultimo contatto, non dall'ultimo controllo
 
 `follow_up_after_days` (impostabile in `/impostazioni`, prudente e spento di default
-come le notifiche) confronta `now` con `application.submitted_at`, **non** con
-`last_email_checked_at`. Quest'ultimo esiste per un motivo diverso — è la finestra
-`SINCE` della prossima ricerca IMAP — e usarlo per il conteggio del silenzio lo
-azzererebbe a ogni controllo: con un controllo al giorno il conteggio non
-supererebbe mai un giorno. Una volta segnato `follow_up_due_at`, la stessa
-candidatura non ricompare finché una risposta vera non la sposta fuori dagli stati "in
-attesa", o finché la data non viene corretta a mano.
+come le notifiche) conta dall'ultimo contatto (`followup.ultimo_contatto`): l'invio, poi
+ogni mail dell'azienda, anche di abbinamento incerto, o uno stato cambiato a mano. Le mail
+classificate `other` non contano, o una newsletter rinvierebbe il promemoria per sempre.
+Contare sempre dall'invio faceva partire «30 giorni senza risposta» il giorno dopo un
+colloquio. **Non** si usa `last_email_checked_at`: è la finestra `SINCE` della prossima
+ricerca IMAP, e azzererebbe il conteggio a ogni controllo.
+
+`follow_up_due_at` si scrive **solo dopo che la mail di promemoria è partita**: segnata
+prima, con l'SMTP giù il promemoria non ripartiva più. La stessa candidatura non ricompare
+fino al contatto successivo.
 
 ## 11. Sicurezza
 
@@ -1249,6 +1344,11 @@ candidature a nome di Filippo. Requisiti minimi:
 - **Le API rispondono 401, non un redirect.** Un client che ha chiesto JSON e riceve una
   pagina HTML di login con stato 307 non vede un errore di autenticazione: vede un
   errore di parsing.
+- **La sessione scade.** È un JWT: 7 giorni senza aprire la dashboard, 30 in tutto, perché un
+  cookie rubato e rinnovato a ogni visita non scadrebbe mai. A ogni lettura si ricontrolla
+  l'allowlist; per chiudere subito tutte le sessioni si cambia `AUTH_SECRET`.
+- **Header**: `nosniff`, `Referrer-Policy: same-origin`, `frame-ancestors 'none'`. Una CSP
+  completa richiede un nonce per richiesta e sbagliarla spegne la dashboard: non c'è.
 - **Nessun open redirect nel login.** Il parametro `next` viene accettato solo se inizia
   per `/`. Altrimenti sarebbe possibile far atterrare qualcuno, dopo un login vero, su
   un sito che somiglia a questo.
@@ -1266,8 +1366,8 @@ candidature a nome di Filippo. Requisiti minimi:
 - **`noindex, nofollow` su tutta l'applicazione**, login compreso.
 - **Bucket PDF privato**, servito esclusivamente con signed URL a scadenza breve. Mai
   URL pubblici, neanche con la scusa che tanto non sono indicizzati.
-- **Rate limiting** sui route handler che creano task, così un bug nella UI non può
-  accodare 200 invii.
+- **Contro un bug della UI che accoda a raffica c'è la deduplica in coda** (§4), non un rate
+  limiting: un task identico a uno aperto non si aggiunge.
 - **Region EU** su Supabase, trattandosi di dati personali.
 - Segreti in `.env` git-ignored lato worker, Environment Variables lato Vercel.
 - Vercel piano Hobby: uso personale e non commerciale, questo caso rientra.
@@ -1335,7 +1435,7 @@ database nomina.
 ## 11ter. Rifinitura: dashboard costi e backup (Fase 10)
 
 **Il consumo si registra come aggregato, non come chiamata.** `llm_usage_log` prende
-una riga per ogni volta che un gestore finisce di parlare con l'LLM — una run di
+una riga per ogni lavoro che parla con l'LLM — una run di
 matching (fino a un centinaio di chiamate allo Stadio 2), una generazione di CV
 (uno o più tentativi del loop di fit), una lettura di profilo, un giro di
 classificazione email — non una riga per singola chiamata al modello. Quegli
@@ -1343,6 +1443,12 @@ aggregati (`MatchReport.llm_calls`/`.input_tokens`, `GeneratedCV.llm_calls`, ...
 il codice li calcola già da soli per il proprio riepilogo in `task.result`;
 sommarli di nuovo riga per riga in `llm_usage_log` non aggiungerebbe un dato in
 più, solo righe da paginare per una dashboard che li rilegge.
+
+**La riga si scrive insieme a ciò che ha pagato, non a run finita.** Nel matching la crea il
+primo salvataggio e i successivi la aggiornano (§7.3); un CV la registra anche se bocciato o
+caduto a metà; contano le risposte scartate perché malformate e le prove a vuoto di
+`jb match`. Scritta dal gestore della dashboard a lavoro riuscito, mancavano il terminale e
+tutte le run cadute, cioè chiamate pagate che `/costi` non mostrava.
 
 **Il prezzo è "n.d." finché non lo si registra a mano, mai una stima nel codice.**
 Vale la stessa regola della RAL non dichiarata (§1): un listino sbagliato è peggio
@@ -1404,10 +1510,10 @@ pensato apposta per "dove vivi davvero"), poi `master_profile.contact.city` — 
 spegnibile da `restrict_to_home_city` in `settings` per chi preferisce vedere anche gli
 annunci fuori sede.
 
-**Dalla città alle province (dicembre 2026).** Una città sola non bastava: Filippo vive a
-Vimercate (MB) e lavorerebbe in sede anche a Milano e nel lecchese, mentre il filtro
-confrontava con la sola Milano, i suoi comuni erano un elenco scritto a mano e Monza e
-Brianza era esclusa per scelta. `home_city` è diventata una lista di sigle di provincia
+**Dalla città alle province (dicembre 2026).** Una città sola non bastava: chi vive in una
+provincia lavorerebbe in sede anche in quelle vicine, mentre il filtro confrontava con una
+città sola, i cui comuni erano un elenco scritto a mano. `home_city` è diventata una lista di
+sigle di provincia
 (`preferred_provinces`), e il confronto passa dall'elenco ISTAT dei comuni (CC BY 4.0) invece
 che dall'elenco a mano. A lista vuota vale la provincia della città del CV, e non si salva:
 cambiando il CV cambia anche lei. La riga salvata prima delle province, con `home_city`, si
@@ -1466,8 +1572,8 @@ Un controllo sui dati veri ha trovato il filtro città a scartare circa 180 annu
 Nessuno dei difetti dava un errore: gli annunci non comparivano, e basta.
 
 **Il luogo si riconosce per parola, non per uguaglianza** (`pipeline/places.py`). "Milano
-MI", "Milan, Italy" e "Lanza, Milano" erano tre città diverse da "Milano". Valgono Milano e
-la sua provincia; Monza e Brianza no, per scelta di Filippo. Un paese o una regione da soli
+MI", "Milan, Italy" e "Lanza, Milano" erano tre città diverse da "Milano". Quali comuni
+valgano lo decidono le province preferite (§11quater). Un paese o una regione da soli
 sono una città *non dichiarata*. Il comune si confronta come pezzo intero: cercato come
 parola, "Magnago" prendeva anche "Cassano Magnago", in provincia di Varese. Il filtro rilegge
 il testo della fonte invece di fidarsi della colonna `city`, così ripara anche le righe
@@ -1517,7 +1623,8 @@ testi: la versione con una query per annuncio ne faceva tre per ciascuno.
 giorno. Prima i cicli annidati ne davano due all'Italia, e le parole italiane non venivano mai
 cercate. Tre delle quattro italiane puntano alla città, con la città accodata alla parola:
 "in Milano, Italy" non trova niente, "milano" dieci su dieci. Adzuna cerca anche con
-`where=Milano`. Jooble no: in qualunque forma scritta in italiano capisce Milano, Texas.
+`where=` sul capoluogo (oggi uno per provincia preferita). Jooble no: in qualunque forma
+scritta in italiano capisce Milano, Texas.
 
 **I testi troncati restano troncati.** Né Adzuna né Jooble offrono il testo intero, e i
 termini di entrambi vietano di andarlo a prendere con un programma dalla pagina di
@@ -1533,7 +1640,7 @@ il resto della fonte e mettono la run in stato `partial`, con il motivo.
 | Rischio | Mitigazione |
 |---|---|
 | **Il PC spento blocca CV e candidature** | Indicatore online/offline sempre visibile, task in coda che partono al riavvio, digest che dice quando è stata l'ultima run. Il worker è scritto 12-factor: spostarlo su un container da ~5€/mese è mezza giornata di lavoro |
-| JSearch free tier stretto (~6 chiamate/giorno) e copre solo ciò che Google indicizza | Query batchate e prioritizzate; le board ATS restano la fonte primaria; l'upgrade a pagamento è una scelta successiva, non un prerequisito |
+| JSearch free tier stretto (~6 chiamate/giorno) e copre solo ciò che Google indicizza | Ricerche che ruotano di giorno in giorno; le board ATS restano la fonte primaria; l'upgrade a pagamento è una scelta successiva, non un prerequisito |
 | Dati personali su servizi terzi | Region EU, bucket privato con signed URL, auth a singolo account, nessun dato in URL o query string |
 | `onnxruntime` / `fastembed` senza wheel su Windows | Motivo per cui si usa Python 3.12; fallback su embedding API (Voyage) dietro la stessa interfaccia |
 | I selettori noti (Tier A) o l'euristica (Tier B) non trovano un campo, o un ATS cambia il markup | Un campo non trovato non blocca la preparazione — resta nell'elenco "campi non trovati" del risultato — e lo stop prima del submit è comunque una revisione umana obbligatoria come ultima rete: nessun form parte senza che tu l'abbia guardato |
@@ -1548,27 +1655,34 @@ il resto della fonte e mettono la run in stato `partial`, con il motivo.
 Job Board/
   worker/                    Python 3.12 — tutto il lavoro pesante
     jobboard/
-      main.py, config.py, db.py, scheduler.py, queue.py, cli.py
+      cli.py, commands/      comandi `jb`
+      queue.py, handlers.py  coda dei task e un gestore per tipo
+      config.py, db.py, logs.py, queue_settings.py, gen_web_schema.py
       models/                SQLAlchemy — fonte di verita' dello schema
-      sources/               base.py + un modulo per adapter
-      pipeline/              ingest, normalize, dedup, salary, text
+      schemas/               Pydantic: profilo, risposte ai form, pool informazioni
+      sources/               base.py + un modulo per adapter (ats.py ne contiene quattro)
+      pipeline/              ingest, normalize, dedup, salary, text, places (+ comuni.csv)
                              criteria, filters, bm25, rank, match
-      ai/                    client, embeddings, rubric, validator, prompts/, pricing.py
-      cv/                    templates/, render.py, fit.py
+      ai/                    client, embeddings, rubric, tailor, validator, pricing, prompts/
+      cv/                    extract, structure, generate, render, fit, templates/
       apply/                 router, fields, selectors (Tier A), heuristics (Tier B), browser, guardrails
-      notify/                email_digest, imap_reader, classifier
-      store/                 profile.py, llm_usage.py (Fase 10.2)
+      notify/                digest, mailer, settings
+      tracking/              imap_reader, classifier, followup, settings
+      store/                 profile, applicant_info, llm_usage, objects (Storage)
       backup.py              esportazione CSV del database, con rotazione (Fase 10.3)
     alembic/
     pyproject.toml
   web/                       Next.js 16 -> Vercel
     src/auth.ts              Auth.js: Google + allowlist a una email
     src/proxy.ts             redirect ottimistico (ex middleware.ts)
-    src/app/                 page.tsx, login/, api/matches/, api/auth/, (dash)/costi/
+    src/app/                 (dash)/ con le pagine, login/, api/ (matches, tasks, profile, auth)
     src/components/          tabella, drawer, filtri, badge, azioni di riga, costs-table.tsx
     src/lib/                 dal.ts (sessione), queries.ts, filters.ts, format.ts, costs.ts
     src/db/schema.ts         generato da: jobboard gen-web-schema
     src/db/supabase-ca.ts    radice TLS del pooler, fissata
   docs/                      questo documento + ROADMAP.md
-  scripts/                   calibrate.py e utility one-off
+  scripts/                   calibrate.py (e worker/scripts/comuni_istat.py)
+  .github/workflows/ci.yml   CI: worker su Windows, web su Linux, nessun segreto
+  jb.cmd, web.cmd            wrapper per la execution policy AllSigned
+  setup-scheduler.cmd        le tre attivita' di Task Scheduler (con run-hidden.vbs)
 ```
