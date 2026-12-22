@@ -546,6 +546,24 @@ def generate_cv(ctx: Contesto) -> dict[str, Any]:
 _PREPARABILE = frozenset({ApplicationStatus.APPROVED, ApplicationStatus.NEEDS_HUMAN})
 
 
+def _ha_contattato(candidatura: Application) -> bool:
+    """Se con questa candidatura l'azienda e' gia' stata contattata davvero.
+
+    Vale se e' stata spedita, o se il suo form e' stato aperto e compilato. Non
+    vale un CV generato e mai mandato, ne' un ``PREPARED`` che non ha aperto
+    niente: la prova a vuoto e il Tier C, che da' solo un link. La dashboard
+    decide con la stessa regola se chiedere conferma (``getStatoInvio`` in
+    ``web/src/lib/applications.ts``): cambiandone una, cambia anche l'altra.
+    """
+    return candidatura.submitted_at is not None or any(
+        e.event_type == ApplicationEventType.PREPARED
+        and e.payload is not None
+        and e.payload.get("dry_run") is False
+        and e.payload.get("tier") != ApplicationTier.C_MANUAL.value
+        for e in candidatura.events
+    )
+
+
 @handler(TaskType.APPLY)
 def apply_to_job(ctx: Contesto) -> dict[str, Any]:
     """Prepara la candidatura nel browser: compila il form, fotografa, si ferma (Fase 7).
@@ -556,11 +574,12 @@ def apply_to_job(ctx: Contesto) -> dict[str, Any]:
     a ``needs_human`` — mai a ``submitted``, che lo scrive solo un click nella
     dashboard dopo che l'invio e' avvenuto davvero nel browser.
 
-    Guardrail in ordine: **cap giornaliero** (quante preparazioni oggi, non
-    quanti invii — e' l'azione automatica da limitare), poi **azienda nuova**
-    (la prima verso ogni azienda richiede la conferma esplicita che arriva
-    nel payload). Il **dry-run globale** non blocca: simula, senza aprire un
-    browser ne' contattare il sito dell'ATS.
+    Guardrail in ordine: **cap giornaliero** (quante preparazioni oggi, anche
+    fallite, non quanti invii — e' l'azione automatica da limitare), poi
+    **azienda nuova** (la prima verso ogni azienda richiede la conferma
+    esplicita che arriva nel payload; vedi ``_ha_contattato``). Il **dry-run
+    globale** non blocca: simula, senza aprire un browser ne' contattare il sito
+    dell'ATS.
     """
     match_id = ctx.payload.get("match_id")
     if not isinstance(match_id, int):
@@ -621,7 +640,11 @@ def apply_to_job(ctx: Contesto) -> dict[str, Any]:
                 select(func.count())
                 .select_from(ApplicationEvent)
                 .where(
-                    ApplicationEvent.event_type == ApplicationEventType.PREPARED,
+                    # Anche le preparazioni fallite: il browser si e' aperto sul
+                    # sito dell'azienda lo stesso, ed e' quello che il tetto limita.
+                    ApplicationEvent.event_type.in_(
+                        (ApplicationEventType.PREPARED, ApplicationEventType.PREPARE_FAILED)
+                    ),
                     ApplicationEvent.occurred_at >= mezzanotte,
                 )
             )
@@ -635,37 +658,17 @@ def apply_to_job(ctx: Contesto) -> dict[str, Any]:
             # riparte da zero, ma il task va accodato di nuovo a mano.
             raise TaskError(esito_cap.reason or "tetto giornaliero raggiunto", definitivo=True)
 
-        precedenti_verso_azienda = (
-            session.scalar(
-                select(func.count())
-                .select_from(Application)
-                .join(Match, Match.id == Application.match_id)
-                .join(Job, Job.id == Match.job_id)
-                .where(
-                    Job.company_normalized == job.company_normalized,
-                    Application.id != candidatura.id,
-                    Application.status != ApplicationStatus.DRAFT,
-                )
-            )
-            or 0
+        # Questa candidatura compresa: riaprire un form gia' aperto non chiede
+        # una seconda volta la conferma data la prima.
+        verso_azienda = (
+            session.query(Application)
+            .join(Match, Match.id == Application.match_id)
+            .join(Job, Job.id == Match.job_id)
+            .filter(Job.company_normalized == job.company_normalized)
+            .all()
         )
-        # Un secondo tentativo sulla stessa candidatura (il browser si e'
-        # fermato con un errore, o si vuole riaprire il form) non deve
-        # richiedere la conferma una seconda volta: e' gia' stata data la
-        # prima volta che questa candidatura e' arrivata a ``prepared``.
-        gia_preparata_prima = (
-            session.scalar(
-                select(func.count())
-                .select_from(ApplicationEvent)
-                .where(
-                    ApplicationEvent.application_id == candidatura.id,
-                    ApplicationEvent.event_type == ApplicationEventType.PREPARED,
-                )
-            )
-            or 0
-        ) > 0
         esito_azienda = check_new_company(
-            precedenti_verso_azienda + (1 if gia_preparata_prima else 0),
+            sum(_ha_contattato(c) for c in verso_azienda),
             confirmed=confermata_nuova_azienda,
         )
         if not esito_azienda.ok:
@@ -1152,6 +1155,11 @@ def run_email_check(
                         payload=payload,
                     )
                 )
+                if classe is not EmailClass.OTHER:
+                    # Il silenzio e' finito: la data in dashboard parlava di quello, e
+                    # finche' resta non se ne segnala un altro. Anche se la mail e'
+                    # dubbia: meglio un promemoria in ritardo di uno falso.
+                    riga.follow_up_due_at = None
                 precedente = riga.status
                 if certa:
                     riga.status = next_status(riga.status, classe)
@@ -1184,18 +1192,6 @@ def run_email_check(
                 controllate.append((riga, job_di[riga.id]))
 
         promemoria_dovuti = find_due(controllate, tracking=tracking, now=ora)
-        for dovuto in promemoria_dovuti:
-            riga = session.get(Application, dovuto.application_id)
-            if riga is not None:
-                riga.follow_up_due_at = ora
-                session.add(
-                    ApplicationEvent(
-                        application_id=riga.id,
-                        event_type=ApplicationEventType.FOLLOW_UP_DUE,
-                        occurred_at=ora,
-                        note=f"{dovuto.days_silent} giorni senza risposta",
-                    )
-                )
 
     promemoria_inviati = 0
     errore_promemoria: str | None = None
@@ -1206,6 +1202,24 @@ def run_email_check(
         except Exception as exc:
             errore_promemoria = _errore_leggibile(exc)
             log.warning("promemoria di follow-up non inviato: %s", exc, exc_info=True)
+
+    if promemoria_inviati:
+        # Solo dopo l'invio: segnate prima, con l'SMTP giu' risultavano gia'
+        # sollecitate e il promemoria non partiva piu'. Cosi' ci riprova il
+        # prossimo controllo.
+        with session_scope() as session:
+            for dovuto in promemoria_dovuti:
+                riga = session.get(Application, dovuto.application_id)
+                if riga is not None:
+                    riga.follow_up_due_at = ora
+                    session.add(
+                        ApplicationEvent(
+                            application_id=riga.id,
+                            event_type=ApplicationEventType.FOLLOW_UP_DUE,
+                            occurred_at=ora,
+                            note=f"{dovuto.days_silent} giorni senza risposta",
+                        )
+                    )
 
     log.info(
         "controllo email: %d candidature, %d mail nuove (%d dubbie), %d cambi di stato, "

@@ -14,7 +14,8 @@ in Task Scheduler sia in un terminale.
 *Il prelievo e' una transazione a se'.* Si marca ``running`` e si chiude subito.
 Tenere aperta la transazione per tutta la durata del lavoro — che per un CV vuol
 dire una chiamata LLM da decine di secondi — significa tenere un lock di riga su
-Supabase per tutto quel tempo, e impedire al battito di scriversi.
+Supabase per tutto quel tempo, e impedire al battito di scriversi: durante il
+lavoro ``_battito`` tocca proprio quella riga ogni mezzo minuto.
 
 *Il fallimento non e' definitivo al primo colpo.* ``attempts`` cresce a ogni
 presa; finche' resta sotto ``max_attempts`` il task torna in coda. Una API che
@@ -37,12 +38,14 @@ import datetime as dt
 import logging
 import platform
 import signal
+import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from types import FrameType
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from . import __version__
@@ -62,16 +65,19 @@ Handler = Callable[["Contesto"], dict[str, Any]]
 #: rete senza dichiarare acceso un PC spento.
 HEARTBEAT_SECONDS = 30
 
-#: Sopra questa soglia un task ancora ``running`` non e' credibile: nessun
-#: singolo task di questo worker dura cosi' a lungo (la rubrica LLM del
-#: matching e' "un buon cinque minuti" nel caso piu' pesante secondo
-#: ``run_pipeline``; un CV e' una manciata di tentativi da una ventina di
-#: secondi l'uno). Se ``claimed_at`` e' piu' vecchio di questo, il processo che
-#: l'aveva preso e' morto senza dirlo — Ctrl+C forzato, finestra chiusa, PC
-#: spento a meta' generazione — e senza un controllo esplicito nessuno lo
-#: riprenderebbe piu': la dashboard mostrerebbe una barra di progresso ferma
-#: li' per sempre, con il log che si interrompe senza un errore da leggere.
-TASK_ORFANO_DOPO = dt.timedelta(minutes=60)
+#: Un task ``running`` che non da' segni di vita da piu' di questo e' stato
+#: abbandonato: il processo che l'aveva preso e' morto senza dirlo — Ctrl+C
+#: forzato, finestra chiusa, PC spento a meta' generazione — e senza un
+#: controllo esplicito nessuno lo riprenderebbe piu': la dashboard mostrerebbe
+#: una barra di progresso ferma li' per sempre, con il log che si interrompe
+#: senza un errore da leggere.
+#:
+#: Si misura da ``updated_at``, che ``_battito`` rinnova ogni trenta secondi
+#: finche' il gestore lavora, e non da ``claimed_at``: quanto dura un lavoro non
+#: dice se qualcuno lo sta ancora facendo, e una soglia sulla durata doveva stare
+#: sopra la run piu' lunga — un'ora in cui i bottoni restavano bloccati. Quindici
+#: minuti sono trenta battiti persi di fila: una rete che cade per un po' ci sta.
+TASK_ORFANO_DOPO = dt.timedelta(minutes=15)
 
 
 class TaskError(RuntimeError):
@@ -228,19 +234,20 @@ def _fallisci(task_id: int, errore: str, *, definitivo: bool = False) -> bool:
     """Segna l'errore. Restituisce ``True`` se il task tornera' in coda."""
     with session_scope() as session:
         riga = session.get(Task, task_id)
-        if riga is None:
-            return False
+        return riga is not None and _segna_fallito(riga, errore, definitivo=definitivo)
 
-        riga.error = errore[:4000]
-        if not definitivo and riga.attempts < riga.max_attempts:
-            riga.status = TaskStatus.PENDING
-            riga.progress_message = f"tentativo {riga.attempts} fallito, riprova"
-            return True
 
-        riga.status = TaskStatus.FAILED
-        riga.progress_message = "non riuscito"
-        riga.finished_at = utcnow()
-        return False
+def _segna_fallito(riga: Task, errore: str, *, definitivo: bool = False) -> bool:
+    riga.error = errore[:4000]
+    if not definitivo and riga.attempts < riga.max_attempts:
+        riga.status = TaskStatus.PENDING
+        riga.progress_message = f"tentativo {riga.attempts} fallito, riprova"
+        return True
+
+    riga.status = TaskStatus.FAILED
+    riga.progress_message = "non riuscito"
+    riga.finished_at = utcnow()
+    return False
 
 
 # --- battito ------------------------------------------------------------------
@@ -257,12 +264,58 @@ def heartbeat(session: Session) -> None:
     riga.hostname = platform.node()[:128]
 
 
+def _batti(task_id: int) -> None:
+    """Il battito durante un lavoro: tocca il worker e la riga del task.
+
+    La seconda e' quella che dice agli altri processi che il task non e'
+    abbandonato (vedi ``TASK_ORFANO_DOPO``). Solo finche' e' ``running``: un
+    battito partito in ritardo non deve riscrivere un task gia' concluso.
+    """
+    with session_scope() as session:
+        heartbeat(session)
+        session.execute(
+            update(Task)
+            .where(Task.id == task_id, Task.status == TaskStatus.RUNNING)
+            .values(updated_at=func.now())
+        )
+
+
+@contextmanager
+def _battito(task_id: int) -> Iterator[None]:
+    """Continua a battere, da un thread a parte, finche' il lavoro e' in corso.
+
+    Un thread e non una riga in ``Contesto.avanza``: fra due chiamate ad
+    ``avanza`` possono passare dieci minuti — una chiamata LLM ne aspetta due e
+    si ritenta cinque volte — e la dashboard dichiara offline dopo due.
+    """
+    finito = threading.Event()
+
+    def ciclo() -> None:
+        while True:
+            try:
+                _batti(task_id)
+            except Exception:
+                log.warning("battito non scritto, riprovo", exc_info=True)
+            if finito.wait(HEARTBEAT_SECONDS):
+                return
+
+    filo = threading.Thread(target=ciclo, name=f"battito-{task_id}", daemon=True)
+    filo.start()
+    try:
+        yield
+    finally:
+        finito.set()
+        # Con una scadenza: se il database non risponde, il lavoro gia' fatto non
+        # deve restare fermo ad aspettare l'ultimo battito.
+        filo.join(timeout=10)
+
+
 # --- recupero di task abbandonati ----------------------------------------------
 
 
-def _task_e_orfano(claimed_at: dt.datetime, *, adesso: dt.datetime) -> bool:
+def _task_e_orfano(ultimo_segno: dt.datetime, *, adesso: dt.datetime) -> bool:
     """Decisione pura, testabile senza database: vedi ``TASK_ORFANO_DOPO``."""
-    return adesso - claimed_at > TASK_ORFANO_DOPO
+    return adesso - ultimo_segno > TASK_ORFANO_DOPO
 
 
 def _task_orfani() -> list[Task]:
@@ -274,31 +327,51 @@ def _task_orfani() -> list[Task]:
     Task Scheduler rilancia come processo nuovo ogni minuto e non ha un
     "avvio" distinto da un giro qualsiasi.
     """
-    adesso = utcnow()
     with session_scope() as session:
+        # L'ora del database, la stessa che scrive ``updated_at``: l'orologio del
+        # PC puo' essere indietro o avanti di minuti.
+        adesso = session.scalar(select(func.now())) or utcnow()
         righe = session.scalars(select(Task).where(Task.status == TaskStatus.RUNNING)).all()
-        return [
-            r
-            for r in righe
-            if r.claimed_at is not None and _task_e_orfano(r.claimed_at, adesso=adesso)
-        ]
+        return [r for r in righe if _task_e_orfano(r.updated_at, adesso=adesso)]
 
 
 def _recupera_orfani() -> None:
     """Rimette in coda (o fallisce, secondo ``attempts``) i task abbandonati.
 
-    Passa dalla stessa ``_fallisci`` di un errore qualunque apposta: un task
+    Passa dalla stessa ``_segna_fallito`` di un errore qualunque apposta: un task
     orfano non e' diverso da un task il cui worker e' morto durante la
     chiamata — merita lo stesso ritentativo fino a ``max_attempts``, non un
     fallimento immediato.
+
+    **Prima di toccarlo aspetta tre battiti e ricontrolla.** Quando il portatile
+    si risveglia l'ultimo segno e' vecchio di ore, ma il processo che teneva il
+    task e' ancora vivo e ricomincia a battere appena torna la rete. Riprenderlo
+    subito farebbe girare due raccolte insieme, con il doppio delle chiamate
+    JSearch.
     """
-    for orfano in _task_orfani():
-        minuti = int(TASK_ORFANO_DOPO.total_seconds() // 60)
-        riprova = _fallisci(
-            orfano.id,
-            f"il worker si e' interrotto mentre lo eseguiva "
-            f"(task rimasto 'running' per piu' di {minuti} minuti senza finire)",
-        )
+    sospetti = _task_orfani()
+    if not sospetti:
+        return
+    log.info("%d task senza segni di vita, ricontrollo fra poco", len(sospetti))
+    time.sleep(3 * HEARTBEAT_SECONDS)
+
+    minuti = int(TASK_ORFANO_DOPO.total_seconds() // 60)
+    for orfano in sospetti:
+        with session_scope() as session:
+            # Bloccata: nel frattempo un altro processo puo' averlo gia' rimesso in
+            # coda, o preso, e un secondo ripristino lo farebbe girare due volte.
+            riga = session.get(Task, orfano.id, with_for_update=True)
+            if (
+                riga is None
+                or riga.status != TaskStatus.RUNNING
+                or riga.updated_at != orfano.updated_at
+            ):
+                continue
+            riprova = _segna_fallito(
+                riga,
+                f"il worker si e' interrotto mentre lo eseguiva "
+                f"(nessun segno di vita per piu' di {minuti} minuti)",
+            )
         log.warning(
             "task %d (%s) abbandonato da un worker interrotto: %s",
             orfano.id,
@@ -341,7 +414,8 @@ def run_once(tipi: tuple[TaskType, ...] | None = None) -> bool:
 
     log.info("task %d (%s) preso in carico", contesto.task_id, contesto.task_type)
     try:
-        risultato = gestore(contesto)
+        with _battito(contesto.task_id):
+            risultato = gestore(contesto)
     except Exception as exc:
         log.exception("task %d fallito", contesto.task_id)
         # Il messaggio di un TaskError e' scritto per essere letto in dashboard:
