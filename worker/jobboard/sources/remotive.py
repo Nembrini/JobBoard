@@ -55,19 +55,22 @@ class RemotiveAdapter(SourceAdapter):
         wanted = tuple(query.keywords)
         emitted: set[str] = set()
 
-        for category in categories:
-            params: dict[str, Any] = {"category": category, "limit": _MAX_PER_CATEGORY}
-            payload = http.get_json(_ENDPOINT, params=params)
-
-            for entry in payload.get("jobs") or []:
-                job = _to_raw_job(entry)
-                # Le categorie si sovrappongono: lo stesso annuncio compare in
-                # "software-dev" e in "devops".
-                if job is None or job.external_id in emitted:
-                    continue
-                if not title_matches(job.title, wanted, " ".join(entry.get("tags") or [])):
-                    continue
+        for job in self.fetch_each((c, self._categoria(http, c, wanted)) for c in categories):
+            # Le categorie si sovrappongono: lo stesso annuncio compare in
+            # "software-dev" e in "devops".
+            if job.external_id not in emitted:
                 emitted.add(job.external_id)
+                yield job
+
+    def _categoria(
+        self, http: HttpClient, category: str, wanted: tuple[str, ...]
+    ) -> Iterator[RawJob]:
+        params: dict[str, Any] = {"category": category, "limit": _MAX_PER_CATEGORY}
+        payload = http.get_json(_ENDPOINT, params=params)
+
+        for entry in payload.get("jobs") or []:
+            job = _to_raw_job(entry)
+            if job and title_matches(job.title, wanted, " ".join(entry.get("tags") or [])):
                 yield job
 
 

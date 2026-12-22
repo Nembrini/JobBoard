@@ -45,6 +45,7 @@ from .base import (
     SearchQuery,
     SourceAdapter,
     SourceError,
+    SourceTemporaryError,
     parse_iso,
     register,
 )
@@ -80,7 +81,9 @@ _COUNTRY_NAMES = {
 _PERIODS = {
     "HOUR": SalaryPeriod.HOURLY,
     "DAY": SalaryPeriod.DAILY,
-    "WEEK": SalaryPeriod.MONTHLY,  # approssimazione: si normalizza comunque ad annuo
+    # Non esiste un periodo settimanale: le cifre si portano ad anno (vedi
+    # ``_to_raw_job``). Letta come mensile, "1000 a settimana" valeva un quarto.
+    "WEEK": SalaryPeriod.YEARLY,
     "MONTH": SalaryPeriod.MONTHLY,
     "YEAR": SalaryPeriod.YEARLY,
 }
@@ -171,17 +174,25 @@ class JSearchAdapter(SourceAdapter):
 
         # Il piano si fa sul budget intero e non sul residuo: cosi' una seconda run
         # dello stesso giorno rifa' le stesse ricerche, solo meno.
-        for keyword, country, city in ricerche_del_giorno(
+        piano = ricerche_del_giorno(
             query.keywords, query.countries, budget, dt.datetime.now(ROMA).date(), query.cities
-        ):
-            if http.calls >= http.tetto:
-                log.warning(
-                    "budget JSearch esaurito (%d chiamate): saltate le ricerche "
-                    "rimanenti, riprendono domani",
-                    budget,
-                )
-                return
-            yield from self._search(http, keyword, country, city, query)
+        )
+
+        def ricerche() -> Iterator[tuple[str, Iterator[RawJob]]]:
+            # Pigro: il budget si controlla prima di ogni ricerca, e quelle che non
+            # partono non contano fra le cadute.
+            for keyword, country, city in piano:
+                if http.calls >= (http.tetto or 0):
+                    log.warning(
+                        "niente altre richieste JSearch (budget di %d chiamate): saltate "
+                        "le ricerche rimanenti",
+                        budget,
+                    )
+                    return
+                nome = f"{country} {keyword}" + (f" ({city})" if city else "")
+                yield nome, self._search(http, keyword, country, city, query)
+
+        yield from self.fetch_each(ricerche())
 
     def http_headers(self) -> dict[str, str]:
         return {
@@ -211,6 +222,11 @@ class JSearchAdapter(SourceAdapter):
         try:
             payload = http.get_json(_ENDPOINT, params=params)
         except SourceError as exc:
+            # Un 5xx o un timeout riguardano questa ricerca. Chiave rifiutata,
+            # endpoint sparito o quota finita (429 anche dopo i ritentativi) valgono
+            # per tutte: si chiude il tetto per non spendere il budget a vuoto.
+            if not isinstance(exc, SourceTemporaryError) or "HTTP 429" in str(exc):
+                http.tetto = http.calls
             raise _explain(exc) from exc
 
         # Nella v5 `data` e' un oggetto (`{"jobs": [...], "cursor": "..."}`), non
@@ -286,6 +302,11 @@ def _to_raw_job(entry: dict[str, Any], country: str) -> RawJob | None:
 
     apply_link = entry.get("job_apply_link")
 
+    periodo = str(entry.get("job_salary_period") or "").upper()
+    per = 52 if periodo == "WEEK" else 1
+    minimo = _number(entry.get("job_min_salary"))
+    massimo = _number(entry.get("job_max_salary"))
+
     return RawJob(
         source=JSearchAdapter.slug,
         external_id=str(job_id),
@@ -300,13 +321,13 @@ def _to_raw_job(entry: dict[str, Any], country: str) -> RawJob | None:
         country=(str(entry.get("job_country") or country)).upper()[:2],
         is_remote=entry.get("job_is_remote") if entry.get("job_is_remote") is not None else None,
         posted_at=_posted_at(entry),
-        salary_min=_number(entry.get("job_min_salary")),
-        salary_max=_number(entry.get("job_max_salary")),
+        salary_min=minimo and minimo * per,
+        salary_max=massimo and massimo * per,
         # `job_salary_currency` non esiste piu' nella v5. Al suo posto c'e' una
         # stringa libera, che e' esattamente quello che `pipeline.salary` sa
         # interpretare — valuta compresa.
         salary_text=str(entry.get("job_salary_string") or "") or None,
-        salary_period=_PERIODS.get(str(entry.get("job_salary_period") or "").upper()),
+        salary_period=_PERIODS.get(periodo),
         contract_hint=str(entry.get("job_employment_type") or "") or None,
         # Il portale vero: "LinkedIn", "Indeed", "Randstad". E' l'unico motivo per
         # cui questa fonte esiste, e senza salvarlo la dashboard mostrerebbe

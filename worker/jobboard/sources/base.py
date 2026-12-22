@@ -349,6 +349,11 @@ class HttpClient:
     #: Sta qui perche' i ritentativi avvengono qui dentro, dove l'adapter non vede:
     #: con un 503 sull'ultima ricerca partivano 9 richieste su un budget di 6.
     tetto: int | None = None
+    #: Le chiavi della fonte, da togliere dai messaggi d'errore: finiscono in
+    #: console e in ``run.error``. Jooble la vuole nel percorso dell'URL, e una
+    #: pagina d'errore puo' ripeterla nel corpo. I token delle board ATS non stanno
+    #: qui: devono restare leggibili.
+    segreti: tuple[str, ...] = ()
     _last_call: float = 0.0
     _client: httpx.Client | None = None
 
@@ -392,45 +397,64 @@ class HttpClient:
         except ValueError as exc:
             # Capita quando una fonte risponde 200 con una pagina HTML di errore o
             # di manutenzione: e' un guasto temporaneo travestito da successo.
-            raise SourceTemporaryError(
-                f"{url}: risposta non JSON ({response.headers.get('content-type')})"
-            ) from exc
+            tipo = response.headers.get("content-type")
+            raise self._errore(SourceTemporaryError, url, f"risposta non JSON ({tipo})") from exc
 
     def _send(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
         if self._client is None:
             raise SourceError("HttpClient va usato come context manager")
         if self.tetto is not None and self.calls >= self.tetto:
             # ``SourceError`` e non temporaneo: tenacity smette di ritentare.
-            raise SourceError(f"{url}: budget di chiamate esaurito, ritentativo non partito")
+            raise self._errore(
+                SourceError, url, "budget di chiamate esaurito, ritentativo non partito"
+            )
 
         self._wait_for_slot()
         self.calls += 1
         try:
             response = self._client.request(method, url, **kwargs)
-        except httpx.TimeoutException as exc:
-            raise SourceTemporaryError(f"{url}: timeout dopo {self.timeout}s") from exc
-        except httpx.TransportError as exc:
-            raise SourceTemporaryError(f"{url}: {type(exc).__name__}") from exc
+        # ``from None``: il messaggio di httpx puo' contenere l'URL intero, chiave compresa.
+        except httpx.TimeoutException:
+            motivo = f"timeout dopo {self.timeout}s"
+            raise self._errore(SourceTemporaryError, url, motivo) from None
+        # Un giro di redirect o un URL rotto non guariscono riprovando.
+        except (httpx.TooManyRedirects, httpx.InvalidURL) as exc:
+            raise self._errore(SourceError, url, type(exc).__name__) from None
+        # Il resto (connessione caduta, corpo compresso male) passa. ``RequestError``
+        # e non ``TransportError``: un errore che esce di qui senza essere un
+        # ``SourceError`` sfugge a chi lo cattura e fa cadere l'intera fonte.
+        except httpx.RequestError as exc:
+            raise self._errore(SourceTemporaryError, url, type(exc).__name__) from None
 
-        _raise_for_status(url, response)
+        self._raise_for_status(url, response)
         return response
+
+    def _oscura(self, testo: str) -> str:
+        for segreto in self.segreti:
+            testo = testo.replace(segreto, "***")
+        return testo
+
+    def _errore(self, tipo: type[SourceError], url: str, motivo: str) -> SourceError:
+        """L'unico punto in cui un URL entra in un messaggio d'errore."""
+        return tipo(f"{self._oscura(url)}: {motivo}")
+
+    def _raise_for_status(self, url: str, response: httpx.Response) -> None:
+        if response.is_success:
+            return
+        code = response.status_code
+        # 429 e 5xx passano; un 404 su una board che non esiste piu' e' definitivo, e
+        # ritentarlo quattro volte con backoff sprecherebbe solo tempo.
+        if code == 429 or code >= 500:
+            raise self._errore(SourceTemporaryError, url, f"HTTP {code}")
+        # Prima si oscura e poi si taglia: il contrario lascia mezza chiave.
+        corpo = self._oscura(response.text)[:200]
+        raise self._errore(SourceError, url, f"HTTP {code} — {corpo}")
 
     def _wait_for_slot(self) -> None:
         elapsed = time.monotonic() - self._last_call
         if self._last_call and elapsed < self._min_interval:
             time.sleep(self._min_interval - elapsed)
         self._last_call = time.monotonic()
-
-
-def _raise_for_status(url: str, response: httpx.Response) -> None:
-    if response.is_success:
-        return
-    code = response.status_code
-    # 429 e 5xx passano; un 404 su una board che non esiste piu' e' definitivo, e
-    # ritentarlo quattro volte con backoff sprecherebbe solo tempo.
-    if code == 429 or code >= 500:
-        raise SourceTemporaryError(f"{url}: HTTP {code}")
-    raise SourceError(f"{url}: HTTP {code} — {response.text[:200]}")
 
 
 class SourceAdapter(ABC):
@@ -500,7 +524,9 @@ class SourceAdapter(ABC):
             except Exception as exc:
                 cadute += 1
                 tipo = "" if isinstance(exc, SourceError) else f"{type(exc).__name__}: "
-                messaggio = f"{self.slug}/{nome}: {tipo}{' '.join(str(exc).split())[:300]}"
+                # Il taglio ferma le risposte lunghe, ma deve lasciare intere le
+                # spiegazioni di JSearch, che dicono come rimediare.
+                messaggio = f"{self.slug}/{nome}: {tipo}{' '.join(str(exc).split())[:800]}"
                 log.warning("%s", messaggio)
                 self.warnings.append(messaggio)
                 self.ricerche[nome] = messaggio
@@ -514,16 +540,19 @@ class SourceAdapter(ABC):
         return not self.missing_settings()
 
     def missing_settings(self) -> list[str]:
-        missing = []
-        for name in self.required_settings:
-            value: Any = getattr(self.settings, name, None)
-            actual = value.get_secret_value() if isinstance(value, SecretStr) else value
-            if not actual:
-                missing.append(name.upper())
-        return missing
+        return [name.upper() for name in self.required_settings if not self._chiave(name)]
+
+    def _chiave(self, name: str) -> str:
+        value: Any = getattr(self.settings, name, None)
+        actual = value.get_secret_value() if isinstance(value, SecretStr) else value
+        return str(actual or "")
 
     def new_client(self) -> HttpClient:
-        return HttpClient(rate_limit_per_min=self.rate_limit_per_min, headers=self.http_headers())
+        return HttpClient(
+            rate_limit_per_min=self.rate_limit_per_min,
+            headers=self.http_headers(),
+            segreti=tuple(filter(None, map(self._chiave, self.required_settings))),
+        )
 
     def http_headers(self) -> dict[str, str]:
         return {}
