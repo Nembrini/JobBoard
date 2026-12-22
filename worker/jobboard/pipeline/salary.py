@@ -52,7 +52,10 @@ _PERIOD_SOURCES: tuple[tuple[SalaryPeriod, str], ...] = (
     (SalaryPeriod.HOURLY, r"/\s*(?:h|hr|ora|hour)\b|\bhourly\b|\bper hour\b|\ball.ora\b"),
     (SalaryPeriod.DAILY, r"/\s*(?:d|day|giorno)\b|\bal giorno\b|\bper day\b|\bdaily\b"),
     (SalaryPeriod.MONTHLY, r"/\s*(?:m|mese|month)\b|\bal mese\b|\bper month\b|\bmensil"),
-    (SalaryPeriod.YEARLY, r"/\s*(?:y|yr|anno|year)\b|\bper year\b|\bannual|\bannuo\b|\bRAL\b"),
+    (
+        SalaryPeriod.YEARLY,
+        r"/\s*(?:y|yr|anno|year)\b|\bper year\b|\bannual|\bannuo\b|\ball.anno\b|\bRAL\b",
+    ),
 )
 
 _PERIOD_PATTERNS = tuple((periodo, re.compile(p, re.I)) for periodo, p in _PERIOD_SOURCES)
@@ -64,6 +67,12 @@ _MENSILITA = re.compile(r"\b(?:x\s*)?(1[2-6])\s*(?:ª\s*)?mensilit", re.I)
 #: Sotto questa cifra un importo annuo sarebbe implausibile in Europa: se il
 #: periodo non è dichiarato, numeri più piccoli non sono RAL.
 _MIN_PLAUSIBLE_YEARLY = 10_000
+#: Sotto questa cifra un importo **dichiarato** annuo non è nemmeno il rimborso di
+#: uno stage: 300 € al mese, il minimo delle linee guida italiane sui tirocini, per
+#: dodici. È più bassa di ``_MIN_PLAUSIBLE_YEARLY`` perché quella deduce il periodo,
+#: questa smentisce una fonte che lo dichiara. In database c'erano 28 (migliaia),
+#: 725 (al giorno) e 1.320 (110 € l'ora per 12), tutti "annui".
+_MIN_STATED_YEARLY = 3_600
 #: Sopra questa cifra un importo orario sarebbe implausibile.
 _MAX_PLAUSIBLE_HOURLY = 500
 
@@ -140,6 +149,13 @@ def _build(
     *,
     months_per_year: int = 12,
 ) -> Salary:
+    # Basta un estremo fuori scala per non fidarsi dell'altro: "38 - 28.749" sono
+    # due numeri pescati dal testo, non una forbice.
+    if period is SalaryPeriod.YEARLY and any(
+        importo < _MIN_STATED_YEARLY for importo in (minimum, maximum) if importo
+    ):
+        return NOT_STATED
+
     rate = _EUR_RATES.get((currency or "").upper())
     eur_min = _to_eur_year(minimum, period, rate, months_per_year)
     eur_max = _to_eur_year(maximum, period, rate, months_per_year)

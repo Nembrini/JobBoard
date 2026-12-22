@@ -133,6 +133,9 @@ def _to_raw_job(entry: dict[str, Any], country: str) -> RawJob | None:
     salary_min = None if predicted else _number(entry.get("salary_min"))
     salary_max = None if predicted else _number(entry.get("salary_max"))
 
+    if country == "it":
+        salary_min, salary_max = _da_migliaia(salary_min, salary_max)
+
     return RawJob(
         source=AdzunaAdapter.slug,
         external_id=str(job_id),
@@ -154,6 +157,21 @@ def _to_raw_job(entry: dict[str, Any], country: str) -> RawJob | None:
         or None,
         raw=entry,
     )
+
+
+def _da_migliaia(minimo: float | None, massimo: float | None) -> tuple[float | None, float | None]:
+    """In Italia Adzuna a volte manda 28 e 35 al posto di 28.000 e 35.000.
+
+    Non è una stima ma l'unità di misura, letta sui dati (dicembre 2026, 221
+    annunci): dove il testo riporta la cifra è sempre in migliaia (7 su 7), e la
+    mediana (40) è vicina a quella delle RAL intere (37.250). Solo Italia e solo fra 20 e
+    99: in Germania 25-32 può essere una paga oraria, e sopra 100 si trovano paghe
+    al giorno o orarie moltiplicate per 12. Quelle le scarta ``pipeline.salary``.
+    """
+    importi = [importo for importo in (minimo, massimo) if importo]
+    if not importi or not all(20 <= importo < 100 for importo in importi):
+        return minimo, massimo
+    return minimo and minimo * 1000, massimo and massimo * 1000
 
 
 def _location(luogo: dict[str, Any], country: str) -> str | None:

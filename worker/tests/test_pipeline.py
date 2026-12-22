@@ -362,6 +362,77 @@ def test_a_declared_salary_survives() -> None:
     assert (job.salary_min, job.salary_max) == (35000, 45000)
 
 
+@pytest.mark.parametrize(
+    ("minimo", "massimo"),
+    [
+        (28, 35),
+        (None, 40),
+        (725, 725),  # 9188: "Tagessatz: maximal 725 EUR am Tag"
+        (1320, 1320),  # 11566: 80-110 euro l'ora nel testo, cioe' 110 x 12
+        (38, 28749),  # 10578: un estremo buono non garantisce l'altro
+        (12, 7200),
+    ],
+)
+def test_un_importo_annuo_implausibile_non_e_dichiarato(
+    minimo: float | None, massimo: float | None
+) -> None:
+    """Un importo che non si sa interpretare e' "n.d.", mai una RAL di 28 euro."""
+    risultato = sal.from_structured(minimo, massimo, "EUR", SalaryPeriod.YEARLY)
+    assert risultato == sal.NOT_STATED
+
+
+def test_il_rimborso_di_uno_stage_resta_dichiarato() -> None:
+    """600 euro al mese sono 7.200 all'anno: pochi, ma veri (11897)."""
+    risultato = sal.from_structured(4800, 7200, "EUR", SalaryPeriod.YEARLY)
+    assert (risultato.min, risultato.max) == (4800, 7200)
+
+
+def test_la_soglia_annua_non_tocca_le_paghe_orarie() -> None:
+    risultato = sal.from_structured(25, 35, "EUR", SalaryPeriod.HOURLY)
+    assert (risultato.min, risultato.period) == (25, SalaryPeriod.HOURLY)
+
+
+def test_anche_il_testo_libero_scarta_un_annuo_implausibile() -> None:
+    """JSearch ha mandato davvero "29,50 € all'anno"."""
+    assert sal.parse("29,50 € all'anno").is_stated is False
+
+
+@pytest.mark.parametrize(
+    ("paese", "minimo", "massimo", "attesi"),
+    [
+        ("it", 28, 35, (28000, 35000)),  # 11642: "28.000€ - 35.000€" nel testo
+        ("it", None, 40, (None, 40000)),
+        ("it", 12, 12, None),  # uno stage: 12 mesi, 12 euro l'ora?
+        ("it", 429, 468, None),
+        ("it", 38, 28749, None),
+        ("de", 25, 32, None),  # in Germania puo' essere una paga oraria
+        ("it", 28000, 35000, (28000, 35000)),
+    ],
+)
+def test_adzuna_italia_manda_le_migliaia(
+    paese: str,
+    minimo: float | None,
+    massimo: float | None,
+    attesi: tuple[int | None, int | None] | None,
+) -> None:
+    """In Italia 28 e 35 sono 28.000 e 35.000; altrove non c'e' una prova che lo dica."""
+    from jobboard.sources.adzuna import _to_raw_job
+
+    entry = {
+        "id": "1",
+        "title": "Backend Developer",
+        "company": {"display_name": "Acme"},
+        "salary_min": minimo,
+        "salary_max": massimo,
+        "salary_is_predicted": "0",
+    }
+    job = _to_raw_job(entry, paese)
+    assert job is not None
+    risultato = norm.normalize(job).salary
+    assert risultato.is_stated is (attesi is not None)
+    assert (risultato.min, risultato.max) == (attesi or (None, None))
+
+
 # --- testo e impronte ---------------------------------------------------------
 
 

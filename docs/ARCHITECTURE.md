@@ -846,6 +846,31 @@ Tre trappole trovate provandole, tutte silenziose:
 3. **Greenhouse e Arbeitnow restituiscono l'HTML con le entità già codificate**: senza
    `unescape` la descrizione è un muro di `&lt;p&gt;`.
 
+### Una RAL annua di 28 euro (dicembre 2026)
+
+Adzuna dichiara tutto ad annuo, ma non sempre lo è. Il 22 dicembre 258 annunci avevano una
+RAL annua sotto i 1.000 euro (69 attivi), quasi tutti arrivati da Adzuna: falsavano
+l'ordinamento e la voce `salary_fit`. Misurati, sono due guasti diversi:
+
+- **fra 20 e 99, in Italia, sono migliaia** (221 annunci). Dove il testo riporta la cifra è
+  sempre in migliaia: 7 su 7 («28.000€ - 35.000€» per 28 e 35). La mediana è 40, contro
+  37.250 delle RAL italiane intere della stessa fonte. L'adapter moltiplica per mille: è
+  l'unità di misura letta sui dati, non una stima;
+- **da 100 in su non si sa.** 725 era una tariffa al giorno, 1.320 erano 110 € l'ora per
+  dodici, e 480, 540, 588-708 sono multipli di dodici come lui. In altri annunci un estremo
+  è buono e l'altro no («38 - 28.749»). Diventano «n.d.» interi.
+
+La moltiplicazione sta in `sources/adzuna.py` e non in `pipeline/salary.py`, perché la prova
+vale solo lì: 25-32 in Germania o 30-36 dollari su RemoteOK possono essere paghe orarie.
+Lo scarto sta invece in `salary._build`, dove passano tutte le fonti: un importo annuo
+sotto 3.600 euro (300 al mese, il minimo delle linee guida sui tirocini) non è una RAL. La
+soglia non è più alta perché i rimborsi degli stage sono veri: 7.200 all'anno sono 600 al
+mese.
+
+Le righe già salvate non si correggono da sole: la raccolta scrive la RAL solo dove manca.
+Le sistema la migration `8d3e5f1a7c24`, da applicare **dopo il merge**, altrimenti il
+worker col codice vecchio riscrive i valori sbagliati su quelle tornate a «n.d.».
+
 ### Le board escono da `source.config` (dicembre 2026)
 
 Fino a dicembre le board seguite erano una lista di token in `source.config["boards"]`
