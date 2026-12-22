@@ -186,3 +186,21 @@ def test_un_modello_senza_prezzo_resta_nd_anche_con_altri_configurati() -> None:
     save_price(sessione, "gemini-3.5-flash-lite", ModelPrice(0.10, 0.40))  # type: ignore[arg-type]
     prezzi = load_pricing(sessione)  # type: ignore[arg-type]
     assert estimate_cost(prezzi, "gemini-3.6-flash", 100, 100) is None
+
+
+def test_una_stampa_che_cade_dopo_la_compressione_lascia_il_consumo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stampe = [(2, 1.5)]  # la prima sfora, la seconda non esce
+
+    def stampa(*args: Any) -> tuple[int, float]:
+        if stampe:
+            return stampe.pop()
+        raise RuntimeError("Chromium caduto")
+
+    monkeypatch.setattr("jobboard.cv.fit._stampa", stampa)
+    provider = ProviderFinto(cv())
+    usi: list[LLMUsage] = []
+    with pytest.raises(RuntimeError, match="Chromium"):
+        generate(provider, profilo(), annuncio(), tmp_path / "cv.pdf", usi=usi)
+    assert len(usi) == provider.chiamate == 2

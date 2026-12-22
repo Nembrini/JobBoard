@@ -21,6 +21,7 @@ from pydantic import SecretStr
 
 from jobboard import handlers
 from jobboard.ai.client import LLMError, LLMResult, LLMTemporaryError, LLMUsage
+from jobboard.apply.browser import PrepareError, PrepareResult
 from jobboard.commands import cv as cv_cmd
 from jobboard.config import Settings
 from jobboard.cv.generate import GenerationError
@@ -107,9 +108,14 @@ class _Banca:
 
     def scalar(self, query: Any) -> int:
         """Il conteggio del tetto: gli eventi dei tipi nominati dalla query."""
-        parametri = query.compile().params.values()
+        parametri = list(query.compile().params.values())
         tipi = {t for p in parametri for t in (p if isinstance(p, list) else [p])}
-        return sum(e.event_type in tipi for riga, _ in self.coppie for e in riga.events)
+        (da,) = [p for p in parametri if isinstance(p, dt.datetime)]
+        return sum(
+            e.event_type in tipi and e.occurred_at >= da
+            for riga, _ in self.coppie
+            for e in riga.events
+        )
 
     def query(self, *entita: Any) -> _Query:
         return _Query(self.coppie if len(entita) > 1 else [riga for riga, _ in self.coppie])
@@ -331,17 +337,51 @@ def test_una_mail_illeggibile_si_scarta_e_le_altre_si_leggono(
     assert riga.status is _STATO.REJECTED
 
 
-def test_una_mail_rifiutata_dal_modello_non_ferma_le_altre(
+def test_una_mail_rifiutata_dal_modello_si_segnala_e_non_torna(
     banca: _Banca, casella: _Casella, modello: _Modello, impostazioni: Settings
 ) -> None:
+    """La risposta vuota per filtro e' uguale a ogni giro: rimandarla bloccava per sempre
+    la data della candidatura, e con lei il promemoria."""
     prima, seconda = banca.candidatura(1, "Acme"), banca.candidatura(2, "Beta")
-    casella.arriva("1", "hr@acme.com")
+    casella.arriva("1", "hr@acme.com", "La tua candidatura")
     casella.arriva("2", "hr@beta.com")
-    modello.esiti = [LLMError("prompt rifiutato")]
-    with pytest.raises(TaskError, match="prompt rifiutato"):
-        handlers.run_email_check(impostazioni)
-    assert prima.last_email_checked_at is None
+    modello.esiti = [LLMError("risposta vuota", LLMUsage("finto", 70, 0))]
+
+    esito = handlers.run_email_check(impostazioni)
+
+    assert (esito["mail_nuove"], esito["mail_dubbie"]) == (2, 1)
+    assert prima.status is _STATO.SUBMITTED
+    assert prima.last_email_checked_at is not None
     assert seconda.status is _STATO.REJECTED
+    (evento,) = [
+        e for e in banca.eventi(ApplicationEventType.EMAIL_RECEIVED) if e.application_id == 1
+    ]
+    assert evento.note == "Mail non classificata, leggila tu"
+    assert evento.payload["uncertain"] is True
+    assert evento.payload["subject"] == "La tua candidatura"
+    assert evento.payload["message_id"] == "<1@x>"
+    # Senza classe: una ``other`` non conterebbe come contatto, e partirebbe
+    # «nessuna risposta» con la risposta in casella.
+    assert "classification" not in evento.payload
+    (consumo,) = [r for r in banca.aggiunte if isinstance(r, LLMUsageLog)]
+    assert (consumo.calls, consumo.input_tokens, consumo.output_tokens) == (2, 170, 40)
+
+    handlers.run_email_check(impostazioni)
+    assert modello.chiamate == 2
+
+
+def test_un_modello_che_non_si_raggiunge_non_brucia_le_mail(
+    banca: _Banca, casella: _Casella, modello: _Modello, impostazioni: Settings
+) -> None:
+    """Chiave o nome del modello sbagliati: nessuna risposta, quindi nessun consumo,
+    e la mail si rilegge quando la configurazione e' a posto."""
+    riga = banca.candidatura(1)
+    casella.arriva("1", "hr@acme.com")
+    modello.esiti = [LLMError("401 chiave non valida")]
+    with pytest.raises(TaskError, match="401"):
+        handlers.run_email_check(impostazioni)
+    assert riga.last_email_checked_at is None
+    assert banca.eventi(ApplicationEventType.EMAIL_RECEIVED) == []
 
 
 # --- run_email_check: il promemoria --------------------------------------------------------
@@ -919,3 +959,144 @@ def test_i_form_falliti_contano_nel_tetto_giornaliero(
     prepara(confermata=True)
     with pytest.raises(TaskError, match="tetto giornaliero"):
         prepara(confermata=True)
+
+
+def test_il_tetto_giornaliero_riparte_a_mezzanotte_di_roma(
+    prepara: Callable[..., dict[str, Any]],
+    banca: _Banca,
+    impostazioni: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Alle 00:30 italiane la preparazione delle 23:00 e' di ieri, anche se in UTC no."""
+    impostazioni.daily_application_cap = 1
+    adesso = dt.datetime(2026, 12, 22, 23, 30, tzinfo=dt.UTC)
+    monkeypatch.setattr(handlers, "utcnow", lambda: adesso)
+    vecchia = _evento(_PREPARED)
+    vecchia.occurred_at = adesso - dt.timedelta(hours=1, minutes=30)
+    banca.coppie[0][0].events.append(vecchia)
+    prepara(confermata=True)
+
+
+# --- apply_to_job: il form che cade a meta' ----------------------------------------------------
+
+
+@pytest.fixture
+def browser_finto(
+    prepara: Callable[..., dict[str, Any]],
+    banca: _Banca,
+    impostazioni: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Callable[[Any], None]:
+    """``apply_to_job`` fuori dalla prova a vuoto, con ``prepare_application`` finto."""
+    impostazioni.dry_run = False
+    monkeypatch.setattr(handlers, "download", lambda *a: None)
+    monkeypatch.setattr("jobboard.apply.fields.build_plan", lambda *a, **k: None)
+    banca.coppie[0][1].apply_url = "https://x/form"
+
+    def esito(valore: Any) -> None:
+        def finto(*args: Any, **kwargs: Any) -> Any:
+            if isinstance(valore, Exception):
+                raise valore
+            return valore
+
+        monkeypatch.setattr("jobboard.apply.browser.prepare_application", finto)
+
+    return esito
+
+
+def test_con_la_finestra_aperta_non_si_ritenta_e_si_puo_segnare_inviata(
+    browser_finto: Callable[[Any], None],
+    prepara: Callable[..., dict[str, Any]],
+    banca: _Banca,
+) -> None:
+    """Ogni ritentativo apriva un'altra finestra coi dati dentro e consumava il tetto."""
+    riga = banca.coppie[0][0]
+    riga.was_dry_run = True  # una prova a vuoto di prima nasconderebbe «Segna come inviata»
+    browser_finto(PrepareError("compilazione fallita: boom", finestra_aperta=True))
+
+    with pytest.raises(TaskError, match="rimasta aperta") as errore:
+        prepara(confermata=True)
+
+    assert errore.value.definitivo
+    assert riga.status is _STATO.NEEDS_HUMAN
+    assert riga.was_dry_run is False
+    assert "Segna come inviata" in riga.error
+    assert "boom" in riga.error
+    assert len(banca.eventi(_FALLITA)) == 1
+
+
+def test_un_apertura_fallita_resta_ritentabile(
+    browser_finto: Callable[[Any], None],
+    prepara: Callable[..., dict[str, Any]],
+    banca: _Banca,
+) -> None:
+    browser_finto(PrepareError("apertura di https://x/form fallita"))
+    with pytest.raises(TaskError) as errore:
+        prepara(confermata=True)
+    assert not errore.value.definitivo
+    assert banca.coppie[0][0].status is _STATO.APPROVED
+
+
+def test_una_preparazione_senza_foto_non_salva_un_percorso_finto(
+    browser_finto: Callable[[Any], None],
+    prepara: Callable[..., dict[str, Any]],
+    banca: _Banca,
+) -> None:
+    browser_finto(PrepareResult(filled=["first_name"], screenshot_path=None))
+    esito = prepara(confermata=True)
+    assert esito["screenshot_path"] is None
+    assert banca.coppie[0][0].screenshots == []
+    assert banca.coppie[0][0].status is _STATO.NEEDS_HUMAN
+
+
+# --- consumo LLM: database giu' e profilo riletto -----------------------------------------------
+
+
+@pytest.fixture
+def consumo_non_scrivibile(monkeypatch: pytest.MonkeyPatch) -> None:
+    def giu(*args: Any, **kwargs: Any) -> None:
+        raise ConnectionError("database irraggiungibile")
+
+    monkeypatch.setattr(handlers, "record_cv_usage", giu)
+
+
+def test_un_consumo_non_registrato_non_rende_ritentabile_un_cv_bocciato(
+    banca: _Banca, officina: _Officina, consumo_non_scrivibile: None
+) -> None:
+    """L'errore del ``finally`` sostituiva il ``TaskError`` definitivo: tre giri di chiamate."""
+    banca.candidatura(1, status=_STATO.DRAFT, submitted_at=None)
+    officina.errore = GenerationError("inventato")
+    with pytest.raises(TaskError, match="inventato") as errore:
+        _rigenera()
+    assert errore.value.definitivo
+
+
+def test_jb_cv_generate_bocciato_esce_pulito_anche_senza_database(
+    banca: _Banca,
+    officina: _Officina,
+    comando: Callable[..., None],
+    consumo_non_scrivibile: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    banca.candidatura(1, status=_STATO.DRAFT, submitted_at=None)
+    officina.errore = GenerationError("inventato")
+    with pytest.raises(typer.Exit):
+        comando(upload_pdf=False)
+
+
+def test_un_cv_riletto_che_il_modello_rifiuta_registra_il_consumo(
+    banca: _Banca, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import jobboard.cv
+
+    def rifiuta(documento: Any) -> None:
+        raise LLMError("JSON non valido", LLMUsage("finto", 900, 30))
+
+    monkeypatch.setattr(handlers, "download", lambda *a: None)
+    monkeypatch.setattr(jobboard.cv, "extract", lambda p: SimpleNamespace(char_count=900))
+    monkeypatch.setattr(jobboard.cv, "structure", rifiuta)
+    with pytest.raises(LLMError):
+        handlers.reparse_profile(
+            Contesto(1, TaskType.REPARSE_PROFILE, {"storage_path": "cv/a.pdf"}, 1, 3)
+        )
+    assert _consumo(banca) == [(None, 1, 900, 30)]

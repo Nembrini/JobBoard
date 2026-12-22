@@ -198,8 +198,8 @@ def generate(
         applicant_info=applicant_info,
         tecnologie_annuncio=tecnologie_annuncio,
         model=modello,
+        usi=usi,
     )
-    usi.extend(fit.usi)
 
     return GeneratedCV(
         cv=fit.cv,

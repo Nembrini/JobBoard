@@ -100,6 +100,7 @@ def fit_to_one_page(
     tecnologie_annuncio: Sequence[str] = (),
     model: str | None = None,
     max_compressioni: int = MAX_COMPRESSIONI,
+    usi: list[LLMUsage] | None = None,
 ) -> FitReport:
     """Rende il CV e lo riduce finche' non sta in una pagina.
 
@@ -107,10 +108,21 @@ def fit_to_one_page(
     resta piu' di una: un CV su due pagine e' un risultato scadente ma
     utilizzabile, mentre un'eccezione a questo punto butterebbe via tutte le
     chiamate gia' spese per generarlo e validarlo.
+
+    ``usi`` e' la lista di chi chiama: il consumo delle compressioni ci finisce
+    subito, cosi' resta anche se poi cade la stampa. E' la stessa di
+    ``FitReport.usi``: chi chiama non deve ricopiarla.
     """
     densita = DENSITA[0]
     pagine, contenuto = _stampa(cv, profile, lingua, densita, destinazione)
-    report = FitReport(cv=cv, pdf=destinazione, pagine=pagine, contenuto=contenuto, densita=densita)
+    report = FitReport(
+        cv=cv,
+        pdf=destinazione,
+        pagine=pagine,
+        contenuto=contenuto,
+        densita=densita,
+        usi=usi if usi is not None else [],
+    )
     if pagine <= 1:
         return report
 

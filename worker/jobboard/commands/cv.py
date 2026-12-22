@@ -52,9 +52,8 @@ def generate_command(
     from ..ai.client import get_provider
     from ..config import get_settings
     from ..cv.generate import GenerationError, generate, storage_path_for
-    from ..handlers import cv_bloccato, salva_cv
+    from ..handlers import cv_bloccato, registra_consumo_cv, salva_cv
     from ..store import load_applicant_info, load_profile
-    from ..store.llm_usage import record_cv_usage
 
     settings = get_settings()
 
@@ -116,8 +115,7 @@ def generate_command(
         raise typer.Exit(1) from exc
     finally:
         # Sempre, anche con --no-upload o se il CV non esce: le chiamate sono partite.
-        with session_scope() as session:
-            record_cv_usage(session, match_id=match_id, model=settings.model_cv, usi=usi)
+        registra_consumo_cv(match_id, settings.model_cv, usi)
 
     with session_scope() as session:
         # Ricontrollato come nel gestore: durante la generazione puo' essere partita.

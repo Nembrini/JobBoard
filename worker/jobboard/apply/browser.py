@@ -57,7 +57,15 @@ _INPUT_TYPE_TO_KIND: dict[str, FieldKind] = {
 
 
 class PrepareError(RuntimeError):
-    """Il form non e' stato aperto o compilato: pagina irraggiungibile, timeout."""
+    """Il form non e' stato aperto o compilato: pagina irraggiungibile, timeout.
+
+    ``finestra_aperta`` dice se sullo schermo e' rimasta la finestra, con quello
+    che era gia' stato scritto: chi chiama non deve aprirne un'altra.
+    """
+
+    def __init__(self, messaggio: str, *, finestra_aperta: bool = False) -> None:
+        super().__init__(messaggio)
+        self.finestra_aperta = finestra_aperta
 
 
 @dataclass(frozen=True)
@@ -270,7 +278,14 @@ def _compila(
         a.logical_key for a in azioni if _fill(elementi[a.field.order], a.field, a.value)
     }
 
-    page.screenshot(path=str(screenshot_path), full_page=True)
+    foto: Path | None = screenshot_path
+    try:
+        page.screenshot(path=str(screenshot_path), full_page=True)
+    except Exception:
+        # Aspetta i font: uno che non arriva la blocca per 30 secondi. Il form e'
+        # gia' compilato, e una foto mancata non e' una preparazione fallita.
+        log.warning("screenshot non riuscito", exc_info=True)
+        foto = None
 
     compilate = scritte_note.keys() | scritte_euristica
     con_valore = [k for k, v in plan.values.items() if v]
@@ -280,7 +295,7 @@ def _compila(
         # certa va detta, altrimenti sembra che il form non la facesse.
         unmatched=sorted(k for k in (*con_valore, *plan.booleans) if k not in compilate),
         resume_uploaded=curriculum_caricato,
-        screenshot_path=screenshot_path,
+        screenshot_path=foto,
         fields_on_page=len(rilevati) + len(scritte_note),
     )
 
@@ -358,8 +373,11 @@ def prepare_application(
 
     risposta = json.loads(righe[0])
     if "errore" in risposta:
-        raise PrepareError(risposta["errore"])
-    return PrepareResult(**{**risposta["esito"], "screenshot_path": screenshot_path})
+        raise PrepareError(
+            risposta["errore"], finestra_aperta=risposta.get("finestra_aperta", False)
+        )
+    foto = risposta["esito"]["screenshot_path"]
+    return PrepareResult(**{**risposta["esito"], "screenshot_path": Path(foto) if foto else None})
 
 
 def _avvia_figlio(diario: Path) -> subprocess.Popen[bytes]:
@@ -433,13 +451,16 @@ def _figlio() -> None:
 
         try:
             esito = _compila(page, plan, known, Path(richiesta["screenshot_path"]))
-            _rispondi({"esito": {**asdict(esito), "screenshot_path": None}})
+            foto = str(esito.screenshot_path) if esito.screenshot_path else None
+            _rispondi({"esito": {**asdict(esito), "screenshot_path": foto}})
         except Exception as exc:
             # A differenza dell'apertura, un errore qui non chiude il browser: la
             # pagina e' comunque visibile, e vedere a che punto si e' fermata
             # aiuta piu' di una finestra chiusa e un messaggio d'errore.
             log.exception("preparazione del form fallita a meta'")
-            _rispondi({"errore": f"compilazione fallita: {exc}"})
+            # Se nel frattempo e' stata chiusa (o il browser e' morto) si puo' riprovare.
+            aperta = bool(page.context.pages) and browser.is_connected()
+            _rispondi({"errore": f"compilazione fallita: {exc}", "finestra_aperta": aperta})
 
         contesto = page.context
         # Senza un ascoltatore Playwright annulla da solo ogni finestra di
