@@ -8,6 +8,7 @@ import {
   insertBoard,
   nomeBoardSchema,
   pausaBoardSchema,
+  rimettiDaVerificare,
   setBoardNome,
   setBoardPausa,
   urlBoardSchema,
@@ -57,6 +58,19 @@ export async function pausaBoard(dati: unknown): Promise<Esito> {
     if (!input.success) return primoErrore(input.error);
     const fatto = await setBoardPausa(input.data.id, input.data.pausa);
     return fatto ? null : "Lo stato della board è cambiato: ricarica la pagina.";
+  });
+}
+
+/** Rilancia il riconoscimento dell'ATS. Con un task già in coda non ne crea un altro. */
+export async function riverificaBoard(dati: unknown): Promise<Esito> {
+  return esegui(async () => {
+    const input = idBoardSchema.safeParse(dati);
+    if (!input.success) return primoErrore(input.error);
+    if (!(await rimettiDaVerificare(input.data.id))) {
+      return "Lo stato della board è cambiato: ricarica la pagina.";
+    }
+    await enqueueTask("verify_board", { board_id: input.data.id });
+    return null;
   });
 }
 

@@ -1,6 +1,6 @@
 import "server-only";
 
-import { and, count, eq, ne, or } from "drizzle-orm";
+import { and, count, eq, exists, isNotNull, or, sql } from "drizzle-orm";
 
 import { getDb } from "@/db";
 import {
@@ -90,6 +90,7 @@ export type CvGenerato = {
   informazioni: InformazioneAggiuntiva[];
   /** Il pool non supera la validazione: una fonte assente non vuol dire cancellata. */
   poolIllegibile: boolean;
+  /** Anche la versione del documento: l'approvazione la riporta indietro. */
   aggiornatoIl: Date;
 };
 
@@ -160,14 +161,26 @@ export async function getGeneratedCv(matchId: number): Promise<CvGenerato | null
  * niente, e riportarla indietro nel ciclo di vita nasconderebbe il fatto che è
  * partita davvero. La condizione sta nella query: fra una lettura e la
  * scrittura il worker può aver cambiato lo stato. `false` se non ha aggiornato.
+ *
+ * `versione` è l'`aggiornatoIl` del CV mostrato: una scheda rimasta aperta mentre
+ * il CV veniva rigenerato altrove approverebbe un documento mai letto. In
+ * `cv_ready` tocca la riga solo la generazione. Il confronto è al millisecondo
+ * perché `updated_at` ha i microsecondi e `Date` li perde: con un'uguaglianza
+ * secca non si approverebbe mai niente.
  */
-export async function approveApplication(matchId: number): Promise<boolean> {
+export async function approveApplication(matchId: number, versione: Date): Promise<boolean> {
   await guard();
 
   const aggiornate = await getDb()
     .update(application)
     .set({ status: "approved", updatedAt: new Date() })
-    .where(and(eq(application.matchId, matchId), eq(application.status, "cv_ready")))
+    .where(
+      and(
+        eq(application.matchId, matchId),
+        eq(application.status, "cv_ready"),
+        sql`date_trunc('milliseconds', ${application.updatedAt}) = ${versione.toISOString()}::timestamptz`,
+      ),
+    )
     .returning({ id: application.id });
 
   return aggiornate.length > 0;
@@ -189,8 +202,8 @@ export async function getApplicationStatus(matchId: number): Promise<Application
 export type StatoInvio = {
   status: ApplicationStatus;
   tier: ApplicationTier;
-  /** `true` quando questa sarebbe la prima candidatura verso questa azienda:
-   *  la UI mostra il dialogo di conferma solo in questo caso. */
+  /** `true` finché verso questa azienda non è partita una candidatura né è stato
+   *  aperto un form: la UI mostra il dialogo di conferma solo in questo caso. */
   primaVoltaPerQuestaAzienda: boolean;
   /** L'ultima preparazione era in `DRY_RUN`: nessun browser è stato aperto. */
   provaAVuoto: boolean;
@@ -211,7 +224,6 @@ export async function getStatoInvio(matchId: number): Promise<StatoInvio | null>
     .select({
       status: application.status,
       tier: application.tier,
-      applicationId: application.id,
       companyNormalized: job.companyNormalized,
       wasDryRun: application.wasDryRun,
       applyUrl: job.applyUrl,
@@ -226,6 +238,21 @@ export async function getStatoInvio(matchId: number): Promise<StatoInvio | null>
   const riga = righe[0];
   if (!riga) return null;
 
+  // La stessa regola del worker (`apply_to_job`): un CV generato e mai spedito
+  // non è un contatto con l'azienda, e nemmeno una prova a vuoto o un Tier C,
+  // che scrivono `prepared` senza aprire nessun form. Questa candidatura conta
+  // come le altre: per riaprire il suo form non serve una seconda conferma.
+  const formAperto = getDb()
+    .select({ id: applicationEvent.id })
+    .from(applicationEvent)
+    .where(
+      and(
+        eq(applicationEvent.applicationId, application.id),
+        eq(applicationEvent.eventType, "prepared"),
+        sql`${applicationEvent.payload} ->> 'dry_run' = 'false'`,
+        sql`${applicationEvent.payload} ->> 'tier' <> 'c_manual'`,
+      ),
+    );
   const precedenti = await getDb()
     .select({ n: count() })
     .from(application)
@@ -234,8 +261,7 @@ export async function getStatoInvio(matchId: number): Promise<StatoInvio | null>
     .where(
       and(
         eq(job.companyNormalized, riga.companyNormalized),
-        ne(application.id, riga.applicationId),
-        ne(application.status, "draft"),
+        or(isNotNull(application.submittedAt), exists(formAperto)),
       ),
     );
 

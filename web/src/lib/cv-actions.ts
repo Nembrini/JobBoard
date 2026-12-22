@@ -71,14 +71,22 @@ export type EsitoApprovazione = { ok: true } | { ok: false; errore: string };
  * dry-run globale, cap giornaliero, conferma alla prima candidatura verso ogni
  * azienda nuova. Qui si registra solo che il documento è stato letto e va bene,
  * che è la decisione che solo una persona può prendere.
+ *
+ * `versione` è l'`aggiornatoIl` del CV che la pagina sta mostrando.
  */
-export async function approvaCandidatura(matchId: number): Promise<EsitoApprovazione> {
+export async function approvaCandidatura(
+  matchId: number,
+  versione: Date,
+): Promise<EsitoApprovazione> {
   if (!(await requireApiSession())) return { ok: false, errore: "non autorizzato" };
 
   if (!idValido(matchId)) return { ok: false, errore: "annuncio non valido" };
+  if (!(versione instanceof Date) || Number.isNaN(versione.getTime())) {
+    return { ok: false, errore: "versione del CV mancante: ricarica la pagina" };
+  }
 
   try {
-    if (!(await approveApplication(matchId))) {
+    if (!(await approveApplication(matchId, versione))) {
       // Rifiutare invece di riscrivere: se la candidatura è già stata inviata o
       // rifiutata, riportarla ad "approvata" nasconderebbe cos'è successo.
       const stato = await getApplicationStatus(matchId);
@@ -87,7 +95,9 @@ export async function approvaCandidatura(matchId: number): Promise<EsitoApprovaz
         errore:
           stato === null
             ? "non c'è ancora un CV da approvare"
-            : `la candidatura è in stato "${stato}": non si approva da qui`,
+            : stato === "cv_ready"
+              ? "il CV è stato rigenerato dopo che hai aperto questa pagina: rileggi quello nuovo, poi approvalo"
+              : `la candidatura è in stato "${stato}": non si approva da qui`,
       };
     }
   } catch (errore) {
