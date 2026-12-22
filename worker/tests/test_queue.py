@@ -8,14 +8,20 @@ si notano finche' non costano una run notturna o una barra ferma a meta'.
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
+import threading
+import time
+from collections.abc import Callable, Iterator
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from jobboard.models import Source
+from jobboard import queue
+from jobboard.models import Source, Task
 from jobboard.models.base import utcnow
-from jobboard.models.enums import RunStatus, TaskType
+from jobboard.models.enums import RunStatus, TaskStatus, TaskType
 from jobboard.pipeline.criteria import MatchCriteria
 from jobboard.pipeline.ingest import IngestReport, SourceOutcome, collect
 from jobboard.pipeline.match import MatchReport
@@ -57,40 +63,184 @@ def test_i_gestori_registrati_coprono_i_tipi_che_la_dashboard_sa_accodare() -> N
     assert TaskType.VERIFY_BOARD in HANDLERS
 
 
-# --- task orfani ---------------------------------------------------------------
-#
-# Solo la decisione pura: _task_orfani() interroga il database e non ha un
-# fixture qui (vedi la nota in cima al file). Quello che si puo' e si deve
-# provare senza database e' la soglia stessa: che non scatti su un task appena
-# preso, e che scatti su uno rimasto 'running' troppo a lungo.
+# --- task orfani e battito -------------------------------------------------------
 
 
 def test_un_task_appena_preso_non_e_orfano() -> None:
-    from jobboard.queue import _task_e_orfano
-
     adesso = utcnow()
-    assert not _task_e_orfano(adesso, adesso=adesso)
+    assert not queue._task_e_orfano(adesso, adesso=adesso)
 
 
-def test_un_task_running_da_oltre_un_ora_e_orfano() -> None:
-    """E' esattamente il task 14 del 1 settembre 2026: claimed_at vecchio,
-    nessun processo vivo dietro, nessun errore scritto da nessuno."""
-    from jobboard.queue import _task_e_orfano
-
+def test_un_task_senza_segni_di_vita_e_orfano() -> None:
+    """E' esattamente il task 14 del 1 settembre 2026: nessun processo vivo
+    dietro, nessun errore scritto da nessuno."""
     adesso = utcnow()
-    preso = adesso - dt.timedelta(minutes=61)
-    assert _task_e_orfano(preso, adesso=adesso)
+    assert queue._task_e_orfano(adesso - dt.timedelta(minutes=16), adesso=adesso)
 
 
-def test_una_rivalutazione_completa_non_supera_la_soglia_per_errore() -> None:
-    """La soglia deve restare sopra i tempi di un run_pipeline con rescore, che
-    puo' superare abbondantemente i cinque minuti tipici della sola rubrica:
-    non deve interrompere un lavoro legittimo ancora in corso."""
-    from jobboard.queue import _task_e_orfano
+class _Coda:
+    """La sessione finta: un task solo, e l'orologio del database."""
 
-    adesso = utcnow()
-    preso = adesso - dt.timedelta(minutes=30)
-    assert not _task_e_orfano(preso, adesso=adesso)
+    def __init__(self, **patch: Any) -> None:
+        base = {
+            "id": 7,
+            "task_type": TaskType.RUN_PIPELINE,
+            "status": TaskStatus.RUNNING,
+            "attempts": 1,
+            "max_attempts": 3,
+            "claimed_at": utcnow() - dt.timedelta(minutes=100),
+            "updated_at": utcnow() - dt.timedelta(minutes=100),
+        }
+        self.task = Task(**{**base, **patch})
+
+    def scalar(self, _query: Any) -> dt.datetime:
+        return utcnow()
+
+    def scalars(self, _query: Any) -> Any:
+        # Una copia: la lettura dei sospetti e la riga ricontrollata dopo sono
+        # due oggetti diversi, come fra due sessioni vere.
+        copia = Task(
+            id=self.task.id,
+            task_type=self.task.task_type,
+            status=self.task.status,
+            claimed_at=self.task.claimed_at,
+            updated_at=self.task.updated_at,
+        )
+        return SimpleNamespace(all=lambda: [copia])
+
+    def get(self, _modello: Any, _id: int, **_opzioni: Any) -> Task:
+        return self.task
+
+
+@pytest.fixture
+def coda(monkeypatch: pytest.MonkeyPatch) -> _Coda:
+    finta = _Coda()
+
+    @contextlib.contextmanager
+    def scope() -> Iterator[_Coda]:
+        yield finta
+
+    monkeypatch.setattr(queue, "session_scope", scope)
+    monkeypatch.setattr(queue.time, "sleep", lambda _s: None)
+    return finta
+
+
+def test_un_lavoro_lungo_ma_vivo_non_e_orfano(coda: _Coda) -> None:
+    """Preso cento minuti fa e battuto adesso: riprenderlo rifarebbe la raccolta."""
+    coda.task.updated_at = utcnow()
+    assert queue._task_orfani() == []
+
+
+def test_un_task_abbandonato_torna_in_coda(coda: _Coda) -> None:
+    queue._recupera_orfani()
+    assert coda.task.status is TaskStatus.PENDING
+
+
+def test_un_task_abbandonato_all_ultimo_tentativo_fallisce(coda: _Coda) -> None:
+    coda.task.attempts = 3
+    queue._recupera_orfani()
+    assert coda.task.status is TaskStatus.FAILED
+    assert "interrotto" in (coda.task.error or "")
+
+
+def test_un_task_che_riprende_a_battere_non_si_tocca(
+    coda: _Coda, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Il portatile che si risveglia: il segno di vita e' vecchio di ore, ma il
+    processo e' ancora li' e ricomincia a battere entro mezzo minuto."""
+    attese: list[float] = []
+
+    def risveglio(secondi: float) -> None:
+        attese.append(secondi)
+        coda.task.updated_at = utcnow()
+
+    monkeypatch.setattr(queue.time, "sleep", risveglio)
+    queue._recupera_orfani()
+    assert coda.task.status is TaskStatus.RUNNING
+    assert sum(attese) > queue.HEARTBEAT_SECONDS
+
+
+def test_un_task_gia_recuperato_da_un_altro_processo_non_si_tocca(
+    coda: _Coda, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        queue.time, "sleep", lambda _s: setattr(coda.task, "status", TaskStatus.DONE)
+    )
+    queue._recupera_orfani()
+    assert coda.task.status is TaskStatus.DONE
+
+
+@pytest.fixture
+def battiti(monkeypatch: pytest.MonkeyPatch, coda: _Coda) -> list[int]:
+    """Un battito ogni centesimo di secondo, contato invece che scritto."""
+    scritti: list[int] = []
+    monkeypatch.setattr(queue, "HEARTBEAT_SECONDS", 0.01)
+    monkeypatch.setattr(queue, "_batti", scritti.append)
+    monkeypatch.setattr(queue, "_recupera_orfani", lambda: None)
+    monkeypatch.setattr(
+        queue, "claim", lambda *_a: queue.Contesto(7, TaskType.CHECK_EMAIL, {}, 1, 3)
+    )
+    return scritti
+
+
+def _aspetta(condizione: Callable[[], bool]) -> None:
+    scadenza = time.monotonic() + 5
+    while not condizione():
+        assert time.monotonic() < scadenza, "il battito non arriva"
+        threading.Event().wait(0.005)
+
+
+@pytest.mark.parametrize("esito", [None, RuntimeError("rotto")])
+def test_il_battito_continua_durante_il_lavoro_e_finisce_con_lui(
+    esito: Exception | None,
+    battiti: list[int],
+    coda: _Coda,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Il gestore non chiama mai ``avanza``: e' una chiamata LLM da dieci minuti."""
+
+    def gestore(_ctx: queue.Contesto) -> dict[str, Any]:
+        _aspetta(lambda: len(battiti) >= 3)
+        if esito:
+            raise esito
+        return {}
+
+    monkeypatch.setitem(HANDLERS, TaskType.CHECK_EMAIL, gestore)
+    assert queue.run_once()
+    assert set(battiti) == {7}
+    assert not [t for t in threading.enumerate() if t.name.startswith("battito")]
+    assert coda.task.status is (TaskStatus.PENDING if esito else TaskStatus.DONE)
+
+
+def test_un_battito_non_scritto_non_ferma_ne_il_lavoro_ne_i_successivi(
+    battiti: list[int], coda: _Coda, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def cade(task_id: int) -> None:
+        battiti.append(task_id)
+        raise OSError("database irraggiungibile")
+
+    monkeypatch.setattr(queue, "_batti", cade)
+
+    def gestore(_ctx: queue.Contesto) -> dict[str, Any]:
+        _aspetta(lambda: len(battiti) >= 2)
+        return {}
+
+    monkeypatch.setitem(HANDLERS, TaskType.CHECK_EMAIL, gestore)
+    queue.run_once()
+    assert coda.task.status is TaskStatus.DONE
+
+
+def test_il_battito_tocca_il_worker_e_il_task(coda: _Coda, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Le due scritture insieme: la prima accende il pallino in dashboard, la
+    seconda e' quella da cui si misura l'abbandono."""
+    eseguite: list[str] = []
+    monkeypatch.setattr(coda, "execute", lambda q: eseguite.append(str(q)), raising=False)
+    monkeypatch.setattr(queue, "heartbeat", lambda _s: eseguite.append("worker"))
+    queue._batti(7)
+    assert eseguite[0] == "worker"
+    assert "UPDATE task SET updated_at=now()" in eseguite[1]
+    # Un battito in ritardo non deve toccare un task gia' concluso.
+    assert "task.status = " in eseguite[1]
 
 
 # --- avanzamento --------------------------------------------------------------
