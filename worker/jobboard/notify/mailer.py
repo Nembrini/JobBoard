@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import smtplib
+import ssl
 from email.message import EmailMessage
 
 from ..config import Settings
@@ -34,7 +35,12 @@ def send_html_email(
     attiva (il prerequisito annotato in ``docs/ROADMAP.md``) Gmail rifiuta
     l'accesso SMTP con la password normale.
     """
-    settings.require("gmail_address", "gmail_app_password")
+    try:
+        settings.require("gmail_address", "gmail_app_password")
+    except RuntimeError as exc:
+        # Una chiave mancante, per chi chiama, non e' diversa da un server
+        # irraggiungibile: stessa scelta di ``ImapMailbox``.
+        raise MailError(str(exc)) from exc
 
     messaggio = EmailMessage()
     messaggio["Subject"] = subject
@@ -45,7 +51,9 @@ def send_html_email(
 
     try:
         with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=30) as smtp:
-            smtp.starttls()
+            # Senza contesto ``starttls`` cifra ma non verifica il certificato: chi si
+            # mette in mezzo si finge Gmail e riceve la App Password in chiaro.
+            smtp.starttls(context=ssl.create_default_context())
             smtp.login(settings.gmail_address, settings.gmail_app_password.get_secret_value())
             smtp.send_message(messaggio)
     except (OSError, smtplib.SMTPException) as exc:

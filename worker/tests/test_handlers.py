@@ -1,0 +1,451 @@
+"""Test dei gestori che hanno effetti fuori dal database: posta, digest, CV.
+
+Nessun database e nessuna rete: una sessione finta che restituisce le righe
+preparate dal test, e al posto di IMAP, SMTP e LLM degli oggetti in memoria.
+Quello che si prova e' cosa resta salvato quando uno di loro si rompe a meta'.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import datetime as dt
+import ssl
+from collections.abc import Callable, Iterator
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from pydantic import SecretStr
+
+from jobboard import handlers
+from jobboard.ai.client import LLMError, LLMResult, LLMTemporaryError, LLMUsage
+from jobboard.config import Settings
+from jobboard.models import Application, ApplicationEvent, Job, LLMUsageLog, Match
+from jobboard.models.enums import (
+    ApplicationEventType,
+    ApplicationStatus,
+    AtsType,
+    EmailClass,
+    RunStatus,
+    TaskType,
+)
+from jobboard.notify import mailer
+from jobboard.notify.settings import NotificationSettings
+from jobboard.pipeline.match import MatchCriteria, MatchReport
+from jobboard.queue import Contesto, TaskError
+from jobboard.tracking.classifier import EmailClassification
+from jobboard.tracking.imap_reader import EmailHeader, ImapError
+from jobboard.tracking.settings import TrackingSettings
+
+_ADESSO = dt.datetime.now(dt.UTC)
+_STATO = ApplicationStatus
+
+
+class _Banca:
+    """Le righe che la sessione finta restituisce e quelle che le vengono aggiunte."""
+
+    def __init__(self) -> None:
+        self.coppie: list[tuple[Application, Job]] = []
+        self.aggiunte: list[Any] = []
+
+    def candidatura(
+        self, id_: int, company: str = "Acme", title: str = "Dev", **patch: Any
+    ) -> Application:
+        job = Job(
+            id=100 + id_,
+            title=title,
+            company=company,
+            company_normalized=company.lower(),
+            url="https://x",
+            ats_type=AtsType.UNKNOWN,
+        )
+        base = {
+            "id": id_,
+            "match_id": 10 + id_,
+            "status": _STATO.SUBMITTED,
+            "submitted_at": _ADESSO - dt.timedelta(days=2),
+        }
+        riga = Application(**{**base, **patch})
+        self.coppie.append((riga, job))
+        return riga
+
+    def eventi(self, tipo: ApplicationEventType) -> list[ApplicationEvent]:
+        return [
+            e for e in self.aggiunte if isinstance(e, ApplicationEvent) and e.event_type is tipo
+        ]
+
+    # --- la parte di ``Session`` che i gestori usano ---
+
+    def get(self, modello: type, id_: int) -> Any:
+        for riga, job in self.coppie:
+            if modello is Application and riga.id == id_:
+                return riga
+            if modello is Job and job.id == id_:
+                return job
+            if modello is Match and riga.match_id == id_:
+                return Match(id=id_, job_id=job.id, gaps=[])
+        return None
+
+    def add(self, riga: Any) -> None:
+        self.aggiunte.append(riga)
+
+    def flush(self) -> None: ...
+
+    def scalar(self, query: Any) -> int:
+        return 0  # i conteggi dei guardrail: nessuna candidatura precedente
+
+    def query(self, *entita: Any) -> _Query:
+        return _Query(self.coppie if len(entita) > 1 else [riga for riga, _ in self.coppie])
+
+
+class _Query:
+    def __init__(self, righe: list[Any]) -> None:
+        self.righe = righe
+
+    def join(self, *args: Any) -> _Query:
+        return self
+
+    filter = join
+
+    def all(self) -> list[Any]:
+        return list(self.righe)
+
+    def one_or_none(self) -> Any:
+        return self.righe[0] if self.righe else None
+
+
+class _Casella:
+    """Un ``MailboxClient`` in memoria: ``corpi`` puo' contenere eccezioni da sollevare."""
+
+    def __init__(self) -> None:
+        self.headers: list[EmailHeader] = []
+        self.corpi: dict[str, str | Exception] = {}
+        self.richiesti: list[str] = []
+        self.errore: Exception | None = None
+
+    def arriva(
+        self, uid: str, sender: str, subject: str = "", corpo: str | Exception = "Purtroppo no."
+    ) -> None:
+        self.headers.append(EmailHeader(uid, f"<{uid}@x>", sender, subject, _ADESSO))
+        self.corpi[uid] = corpo
+
+    def search_since(self, since: dt.date) -> list[EmailHeader]:
+        if self.errore:
+            raise self.errore
+        return self.headers
+
+    def fetch_body(self, uid: str) -> str:
+        self.richiesti.append(uid)
+        corpo = self.corpi[uid]
+        if isinstance(corpo, Exception):
+            raise corpo
+        return corpo
+
+    def close(self) -> None: ...
+
+
+class _Modello:
+    """Risponde sempre ``rejection``, salvo le eccezioni messe in ``esiti``."""
+
+    def __init__(self) -> None:
+        self.esiti: list[Exception | None] = []
+        self.chiamate = 0
+
+    def generate_structured(self, prompt: str, schema: Any, **kwargs: Any) -> LLMResult[Any]:
+        self.chiamate += 1
+        errore = self.esiti.pop(0) if self.esiti else None
+        if errore:
+            raise errore
+        return LLMResult(
+            EmailClassification(classification=EmailClass.REJECTION, summary="Non prosegue."),
+            LLMUsage("finto", 100, 40),
+        )
+
+
+@pytest.fixture
+def impostazioni() -> Settings:
+    return Settings(gmail_address="io@example.com", gmail_app_password=SecretStr("app-pass"))
+
+
+@pytest.fixture
+def banca(monkeypatch: pytest.MonkeyPatch, impostazioni: Settings) -> _Banca:
+    finta = _Banca()
+
+    @contextlib.contextmanager
+    def scope() -> Iterator[_Banca]:
+        yield finta
+
+    monkeypatch.setattr(handlers, "session_scope", scope)
+    monkeypatch.setattr("jobboard.config.get_settings", lambda: impostazioni)
+    monkeypatch.setattr(Contesto, "avanza", lambda *args: None)
+    return finta
+
+
+@pytest.fixture
+def casella(monkeypatch: pytest.MonkeyPatch, banca: _Banca) -> _Casella:
+    finta = _Casella()
+    monkeypatch.setattr("jobboard.tracking.imap_reader.ImapMailbox", lambda settings: finta)
+    monkeypatch.setattr(
+        "jobboard.tracking.settings.load_tracking_settings",
+        lambda session: TrackingSettings(enabled=True, follow_up_after_days=7),
+    )
+    return finta
+
+
+@pytest.fixture
+def modello(monkeypatch: pytest.MonkeyPatch) -> _Modello:
+    finto = _Modello()
+    monkeypatch.setattr("jobboard.ai.client.get_provider", lambda settings: finto)
+    return finto
+
+
+# --- run_pipeline: la posta non fa ripetere la raccolta ----------------------------------
+
+
+@pytest.fixture
+def run(monkeypatch: pytest.MonkeyPatch, banca: _Banca) -> Callable[..., dict[str, Any]]:
+    """``run_pipeline`` con raccolta e matching gia' riusciti."""
+    raccolta = SimpleNamespace(
+        status=RunStatus.OK,
+        fetched=1,
+        persisted_new=1,
+        persisted_updated=0,
+        api_calls=6,
+        batch_id="b",
+        outcomes=[],
+    )
+    monkeypatch.setattr("jobboard.pipeline.ingest.ingest", lambda *a, **k: raccolta)
+    monkeypatch.setattr(
+        "jobboard.pipeline.match.run_matching",
+        lambda *a, **k: MatchReport(criteria=MatchCriteria()),
+    )
+    monkeypatch.setattr(
+        "jobboard.notify.settings.load_notification_settings",
+        lambda *a, **k: NotificationSettings(enabled=True, threshold=65),
+    )
+    monkeypatch.setattr(handlers, "_segna_run", lambda esito: None)
+
+    def esegui() -> dict[str, Any]:
+        return handlers.run_pipeline(Contesto(1, TaskType.RUN_PIPELINE, {}, 1, 3))
+
+    return esegui
+
+
+def test_un_errore_qualunque_del_digest_non_fa_fallire_la_run(
+    run: Callable[..., dict[str, Any]], casella: _Casella, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def rotto(*args: Any) -> None:
+        raise RuntimeError("Variabili d'ambiente mancanti in worker/.env: GMAIL_ADDRESS")
+
+    monkeypatch.setattr("jobboard.notify.digest.send_digest", rotto)
+    esito = run()
+    assert "GMAIL_ADDRESS" in esito["notifica_errore"]
+    assert esito["annunci_raccolti"] == 1
+
+
+def test_imap_che_cade_durante_la_ricerca_non_fa_fallire_la_run(
+    run: Callable[..., dict[str, Any]], banca: _Banca, casella: _Casella
+) -> None:
+    banca.candidatura(1)
+    casella.errore = ImapError("lettura header IMAP fallita: connessione chiusa")
+    assert "connessione chiusa" in run()["controllo_email_errore"]
+
+
+def test_un_errore_imprevisto_della_posta_non_fa_fallire_la_run(
+    run: Callable[..., dict[str, Any]], banca: _Banca, casella: _Casella
+) -> None:
+    banca.candidatura(1)
+    casella.errore = LookupError("unknown encoding: unknown-8bit")
+    assert "LookupError: unknown encoding" in run()["controllo_email_errore"]
+
+
+def test_la_quota_llm_finita_non_fa_fallire_la_run(
+    run: Callable[..., dict[str, Any]], banca: _Banca, casella: _Casella, modello: _Modello
+) -> None:
+    banca.candidatura(1)
+    casella.arriva("1", "hr@acme.com")
+    modello.esiti = [LLMTemporaryError("quota esaurita")]
+    assert "quota esaurita" in run()["controllo_email_errore"]
+
+
+# --- run_email_check: cosa resta salvato quando si interrompe ------------------------------
+
+
+def test_la_quota_che_finisce_a_meta_salva_quello_gia_letto(
+    banca: _Banca, casella: _Casella, modello: _Modello, impostazioni: Settings
+) -> None:
+    """La candidatura rimasta indietro non deve risultare controllata: la finestra di
+    domani parte da li', e la sua mail non verrebbe letta mai piu'."""
+    letta, indietro = banca.candidatura(1, "Acme"), banca.candidatura(2, "Beta")
+    casella.arriva("1", "hr@acme.com")
+    casella.arriva("2", "hr@beta.com")
+    modello.esiti = [None, LLMTemporaryError("quota esaurita")]
+
+    with pytest.raises(TaskError, match="quota esaurita"):
+        handlers.run_email_check(impostazioni)
+
+    assert letta.status is _STATO.REJECTED
+    assert letta.last_email_checked_at is not None
+    assert indietro.status is _STATO.SUBMITTED
+    assert indietro.last_email_checked_at is None
+    (consumo,) = [r for r in banca.aggiunte if isinstance(r, LLMUsageLog)]
+    assert (consumo.calls, consumo.input_tokens, consumo.output_tokens) == (1, 100, 40)
+
+
+def test_una_candidatura_non_controllata_non_risulta_silenziosa(
+    banca: _Banca, casella: _Casella, modello: _Modello, impostazioni: Settings
+) -> None:
+    """Il promemoria «nessuna risposta» partirebbe con la risposta ancora da leggere."""
+    banca.candidatura(1, submitted_at=_ADESSO - dt.timedelta(days=30))
+    casella.arriva("1", "hr@acme.com")
+    modello.esiti = [LLMTemporaryError("quota esaurita")]
+    with pytest.raises(TaskError):
+        handlers.run_email_check(impostazioni)
+    assert banca.eventi(ApplicationEventType.FOLLOW_UP_DUE) == []
+
+
+def test_una_mail_illeggibile_si_scarta_e_le_altre_si_leggono(
+    banca: _Banca, casella: _Casella, modello: _Modello, impostazioni: Settings
+) -> None:
+    riga = banca.candidatura(1)
+    casella.arriva("1", "hr@acme.com", corpo=LookupError("codec sconosciuto"))
+    casella.arriva("2", "hr@acme.com")
+    assert handlers.run_email_check(impostazioni)["mail_nuove"] == 1
+    assert riga.status is _STATO.REJECTED
+
+
+def test_una_mail_rifiutata_dal_modello_non_ferma_le_altre(
+    banca: _Banca, casella: _Casella, modello: _Modello, impostazioni: Settings
+) -> None:
+    prima, seconda = banca.candidatura(1, "Acme"), banca.candidatura(2, "Beta")
+    casella.arriva("1", "hr@acme.com")
+    casella.arriva("2", "hr@beta.com")
+    modello.esiti = [LLMError("prompt rifiutato")]
+    with pytest.raises(TaskError, match="prompt rifiutato"):
+        handlers.run_email_check(impostazioni)
+    assert prima.last_email_checked_at is None
+    assert seconda.status is _STATO.REJECTED
+
+
+# --- run_email_check: a quale candidatura appartiene la mail -------------------------------
+
+
+def test_un_noreply_qualunque_non_tocca_reply(
+    banca: _Banca, casella: _Casella, modello: _Modello, impostazioni: Settings
+) -> None:
+    """E il corpo non si scarica nemmeno: e' posta che non riguarda nessuna candidatura."""
+    riga = banca.candidatura(1, "Reply")
+    casella.arriva("1", "Beta <noreply@beta.com>", "La tua candidatura")
+    handlers.run_email_check(impostazioni)
+    assert riga.status is _STATO.SUBMITTED
+    assert casella.richiesti == []
+
+
+def test_un_abbinamento_dubbio_si_registra_senza_cambiare_stato(
+    banca: _Banca, casella: _Casella, modello: _Modello, impostazioni: Settings
+) -> None:
+    riga = banca.candidatura(1, "Reply")
+    casella.arriva("1", "no-reply@greenhouse.io", "Candidatura in Reply")
+    esito = handlers.run_email_check(impostazioni)
+    assert riga.status is _STATO.SUBMITTED
+    assert (esito["mail_nuove"], esito["mail_dubbie"], esito["cambi_stato"]) == (1, 1, 0)
+    (evento,) = banca.eventi(ApplicationEventType.EMAIL_RECEIVED)
+    assert evento.payload is not None and evento.payload["uncertain"] is True
+    assert evento.note is not None and evento.note.startswith("Abbinamento incerto")
+
+
+def test_un_ats_terzo_con_l_azienda_nell_oggetto_cambia_lo_stato(
+    banca: _Banca, casella: _Casella, modello: _Modello, impostazioni: Settings
+) -> None:
+    riga = banca.candidatura(1, "Acme")
+    casella.arriva("1", "no-reply@greenhouse.io", "La tua candidatura in Acme")
+    handlers.run_email_check(impostazioni)
+    assert riga.status is _STATO.REJECTED
+
+
+def test_due_candidature_indistinguibili_restano_aperte(
+    banca: _Banca, casella: _Casella, modello: _Modello, impostazioni: Settings
+) -> None:
+    righe = [banca.candidatura(1, title="Backend"), banca.candidatura(2, title="Frontend")]
+    casella.arriva("1", "hr@acme.com", "La tua candidatura")
+    handlers.run_email_check(impostazioni)
+    assert [r.status for r in righe] == [_STATO.SUBMITTED] * 2
+    assert len(banca.eventi(ApplicationEventType.EMAIL_RECEIVED)) == 2
+    assert modello.chiamate == 1
+
+
+def test_il_titolo_nel_corpo_sceglie_fra_due_candidature(
+    banca: _Banca, casella: _Casella, modello: _Modello, impostazioni: Settings
+) -> None:
+    back, front = banca.candidatura(1, title="Backend"), banca.candidatura(2, title="Frontend")
+    casella.arriva("1", "hr@acme.com", "Esito", "Per il ruolo Frontend abbiamo scelto altri.")
+    handlers.run_email_check(impostazioni)
+    assert back.status is _STATO.SUBMITTED
+    assert front.status is _STATO.REJECTED
+    assert len(banca.eventi(ApplicationEventType.EMAIL_RECEIVED)) == 1
+
+
+def test_il_rifiuto_di_una_candidatura_gia_chiusa_non_chiude_l_altra(
+    banca: _Banca, casella: _Casella, modello: _Modello, impostazioni: Settings
+) -> None:
+    """Filippo legge il rifiuto e chiude A a mano; il worker trova la stessa mail dopo,
+    quando in attesa e' rimasta solo B."""
+    banca.candidatura(1, title="Backend", status=_STATO.REJECTED)
+    aperta = banca.candidatura(2, title="Frontend")
+    casella.arriva("1", "hr@acme.com", "La tua candidatura")
+    handlers.run_email_check(impostazioni)
+    assert aperta.status is _STATO.SUBMITTED
+
+
+def test_una_mail_gia_attribuita_non_si_rilegge_per_un_altra_candidatura(
+    banca: _Banca, casella: _Casella, modello: _Modello, impostazioni: Settings
+) -> None:
+    """La ricerca IMAP ha la granularita' del giorno: la stessa mail torna domani."""
+    evento = ApplicationEvent(
+        event_type=ApplicationEventType.EMAIL_RECEIVED,
+        occurred_at=_ADESSO,
+        payload={"message_id": "<1@x>"},
+    )
+    banca.candidatura(1, title="Backend", status=_STATO.REJECTED, events=[evento])
+    aperta = banca.candidatura(2, title="Frontend")
+    casella.arriva("1", "hr@acme.com", "Frontend")
+    handlers.run_email_check(impostazioni)
+    assert aperta.status is _STATO.SUBMITTED
+    assert casella.richiesti == []
+
+
+# --- SMTP --------------------------------------------------------------------------------
+
+
+def test_smtp_verifica_il_certificato_prima_del_login(
+    monkeypatch: pytest.MonkeyPatch, impostazioni: Settings
+) -> None:
+    """``starttls()`` senza contesto cifra ma non controlla con chi sta parlando."""
+    contesti: list[ssl.SSLContext] = []
+
+    class _Smtp:
+        def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+
+        def __enter__(self) -> _Smtp:
+            return self
+
+        def __exit__(self, *exc: object) -> None: ...
+
+        def starttls(self, *, context: ssl.SSLContext) -> None:
+            contesti.append(context)
+
+        def login(self, user: str, password: str) -> None: ...
+
+        def send_message(self, msg: Any) -> None: ...
+
+    monkeypatch.setattr(mailer.smtplib, "SMTP", _Smtp)
+    mailer.send_html_email(impostazioni, to_addr="io@x.it", subject="s", html="h", text="t")
+    assert contesti[0].verify_mode is ssl.CERT_REQUIRED
+    assert contesti[0].check_hostname
+
+
+def test_le_credenziali_mancanti_sono_un_mailerror() -> None:
+    """E' quello che promette ``MailError``, e che i chiamanti intercettano."""
+    vuote = Settings(gmail_address="", gmail_app_password=SecretStr(""))
+    with pytest.raises(mailer.MailError, match="GMAIL"):
+        mailer.send_html_email(vuote, to_addr="io@x.it", subject="s", html="h", text="t")

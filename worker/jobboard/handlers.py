@@ -8,8 +8,6 @@ LLM.
 
 from __future__ import annotations
 
-import dataclasses
-import datetime as dt
 import logging
 import tempfile
 from collections.abc import Callable
@@ -42,7 +40,7 @@ if TYPE_CHECKING:
     from .pipeline.ingest import IngestReport
     from .pipeline.match import MatchReport
     from .sources import HttpClient
-    from .tracking.imap_reader import EmailHeader
+    from .tracking.imap_reader import EmailHeader, SentApplication
 
 log = logging.getLogger(__name__)
 
@@ -170,7 +168,6 @@ def run_pipeline(ctx: Contesto) -> dict[str, Any]:
     # su un worker che sta solo scrivendo il battito.
     from .config import get_settings
     from .notify.digest import send_digest
-    from .notify.mailer import MailError
     from .notify.settings import load_notification_settings
     from .pipeline.ingest import ingest
     from .pipeline.match import MatchingError, run_matching
@@ -240,15 +237,17 @@ def run_pipeline(ctx: Contesto) -> dict[str, Any]:
     # Il digest e' un effetto collaterale, non il lavoro: una mail non partita
     # non deve far fallire un task che ha gia' salvato raccolta e punteggi. Vale
     # lo stesso principio di `valutazione.errors` per lo Stadio 2 — si registra
-    # e si va avanti.
+    # e si va avanti. Qualunque eccezione, non solo quelle previste: la coda
+    # ritenta il task intero, e ogni presa rifa' la raccolta e le sue chiamate
+    # JSearch per un guasto che con la raccolta non c'entra.
     inviate = 0
     errore_digest: str | None = None
     try:
         digest = send_digest(notifiche, valutazione, settings)
         inviate = digest.count if digest else 0
-    except MailError as exc:
-        errore_digest = str(exc)
-        log.warning("digest non inviato: %s", exc)
+    except Exception as exc:
+        errore_digest = _errore_leggibile(exc)
+        log.warning("digest non inviato: %s", exc, exc_info=True)
 
     # Stesso principio del digest: il controllo email e' un effetto
     # collaterale della run giornaliera, non il lavoro. Un IMAP giu' o una
@@ -258,9 +257,9 @@ def run_pipeline(ctx: Contesto) -> dict[str, Any]:
     errore_email: str | None = None
     try:
         controllo_email = run_email_check(settings)
-    except TaskError as exc:
-        errore_email = str(exc)
-        log.warning("controllo email non riuscito: %s", exc)
+    except Exception as exc:
+        errore_email = _errore_leggibile(exc)
+        log.warning("controllo email non riuscito: %s", exc, exc_info=True)
 
     return _riepilogo(
         raccolta,
@@ -313,6 +312,20 @@ def _riepilogo(
         "controllo_email": controllo_email,
         "controllo_email_errore": errore_email,
     }
+
+
+def _errore_leggibile(exc: Exception) -> str:
+    """Come in ``queue.run_once``: il tipo si dice solo quando il messaggio non basta.
+
+    ``TaskError``, ``MailError`` e ``ImapError`` sono scritti per essere letti in
+    dashboard; di un ``LookupError`` il nome e' meta' della diagnosi.
+    """
+    from .notify.mailer import MailError
+    from .tracking.imap_reader import ImapError
+
+    if isinstance(exc, (TaskError, MailError, ImapError)):
+        return str(exc)
+    return f"{type(exc).__name__}: {exc}"
 
 
 def _primo_errore(raccolta: IngestReport) -> str:
@@ -757,23 +770,6 @@ def _application_per(session: Session, match_id: int, job: Job) -> Application:
     return candidatura
 
 
-@dataclasses.dataclass(frozen=True)
-class _CandidaturaInAttesa:
-    """Quel poco che serve della candidatura per la fase IMAP+LLM.
-
-    Letta dentro una sessione e usata fuori: la fase lenta (una connessione
-    IMAP piu' un giudizio LLM per ogni mail nuova) non deve tenerne una
-    aperta, stesso motivo delle "tre transazioni separate" di ``generate_cv``.
-    """
-
-    application_id: int
-    job_title: str
-    company: str
-    company_normalized: str
-    since: dt.date
-    known_message_ids: frozenset[str]
-
-
 @handler(TaskType.VERIFY_BOARD)
 def verify_board(ctx: Contesto) -> dict[str, Any]:
     """Riconosce l'ATS di una board incollata nella pagina «Aziende».
@@ -912,15 +908,19 @@ def run_email_check(
     promemoria restano fuori dalla sessione di scrittura per lo stesso motivo
     del digest in ``run_pipeline``: una mail non partita non deve far fallire
     quello che e' gia' stato salvato.
+
+    **Se la seconda fase si interrompe, la terza gira lo stesso** e l'errore si
+    solleva alla fine: le mail gia' classificate e i token gia' spesi si salvano.
+    Le candidature con mail rimaste da leggere tengono la finestra di ricerca di
+    prima, cosi' il prossimo controllo le ritrova.
     """
     # Import ritardati: il client LLM e imaplib non devono pesare su un
     # worker che sta solo scrivendo il battito.
-    from .ai.client import get_provider
+    from .ai.client import LLMTemporaryError, get_provider
     from .models.enums import EmailClass
-    from .notify.mailer import MailError
     from .tracking.classifier import classify, is_new_message, next_status
-    from .tracking.followup import WAITING_STATUSES, find_due, send_followup_reminders
-    from .tracking.imap_reader import ImapError, ImapMailbox, select_related
+    from .tracking.followup import find_due, send_followup_reminders
+    from .tracking.imap_reader import ImapError, ImapMailbox, pick_by_title, select_related
     from .tracking.settings import load_tracking_settings
 
     def _step(percentuale: int, messaggio: str) -> None:
@@ -931,6 +931,7 @@ def run_email_check(
         "attivo": False,
         "candidature_controllate": 0,
         "mail_nuove": 0,
+        "mail_dubbie": 0,
         "cambi_stato": 0,
         "promemoria_dovuti": 0,
         "promemoria_inviati": 0,
@@ -941,20 +942,24 @@ def run_email_check(
         if not tracking.enabled:
             return vuoto
 
+        # Tutte quelle spedite, non solo quelle in attesa: una mail sulla
+        # candidatura A, gia' chiusa, altrimenti sembrerebbe riguardare l'unica
+        # rimasta aperta nella stessa azienda.
         righe = (
             session.query(Application, Job)
             .join(Match, Match.id == Application.match_id)
             .join(Job, Job.id == Match.job_id)
-            .filter(Application.status.in_(list(WAITING_STATUSES)))
+            .filter(Application.submitted_at.is_not(None))
             .all()
         )
-        grezzi = (_contesto_per(candidatura, job) for candidatura, job in righe)
-        contesti = [c for c in grezzi if c is not None]
+        inviate = [c for c in (_inviata(a, job) for a, job in righe) if c is not None]
+        job_di = {candidatura.id: job for candidatura, job in righe}
 
-    if not contesti:
+    in_attesa = [c for c in inviate if c.waiting]
+    if not in_attesa:
         return {**vuoto, "attivo": True}
 
-    _step(15, f"{len(contesti)} candidature in attesa, apro la casella")
+    _step(15, f"{len(in_attesa)} candidature in attesa, apro la casella")
     try:
         mailbox = ImapMailbox(settings)
     except ImapError as exc:
@@ -964,56 +969,94 @@ def run_email_check(
         # domani) senza bisogno di tenere questo in coda.
         raise TaskError(str(exc), definitivo=True) from exc
 
-    esiti: dict[int, list[tuple[EmailHeader, EmailClass, str]]] = {}
+    # Una mail gia' attribuita non si riguarda per nessun'altra candidatura: la
+    # ricerca IMAP ha la granularita' del giorno, e la stessa torna due volte.
+    gia_lette = frozenset[str]().union(
+        *(c.known_message_ids | c.uncertain_message_ids for c in inviate)
+    )
+    esiti: list[tuple[EmailHeader, list[int], bool, EmailClass, str]] = []
+    rimandate: set[int] = set()
+    errore: Exception | None = None
     chiamate_llm = 0
     token_in = 0
     token_out = 0
     try:
-        since_globale = min(c.since for c in contesti)
-        headers = mailbox.search_since(since_globale)
+        headers = mailbox.search_since(min(c.since for c in in_attesa))
         _step(30, f"{len(headers)} messaggi nella finestra, correlo per candidatura")
 
+        da_leggere: list[tuple[EmailHeader, list[SentApplication], bool]] = []
+        for intestazione in headers:
+            if not is_new_message(intestazione.message_id, gia_lette):
+                continue
+            correlate, certa = select_related(intestazione, inviate)
+            if any(c.awaits(intestazione) for c in correlate):
+                da_leggere.append((intestazione, correlate, certa))
+
         provider = get_provider(settings)
-        for indice, contesto in enumerate(contesti):
-            correlate = select_related(
-                headers,
-                since=contesto.since,
-                company_normalized=contesto.company_normalized,
-                known_message_ids=contesto.known_message_ids,
-            )
-            known = contesto.known_message_ids
-            nuove = [h for h in correlate if is_new_message(h.message_id, known)]
-            classificate: list[tuple[EmailHeader, EmailClass, str]] = []
-            for intestazione in nuove:
+        for indice, (intestazione, correlate, certa) in enumerate(da_leggere):
+            try:
                 corpo = mailbox.fetch_body(intestazione.uid)
+            except ImapError as exc:
+                errore = exc
+                rimandate |= _ids_in_attesa(da_leggere[indice:])
+                break
+            except Exception:
+                # Una mail malformata lo e' anche domani: si scarta lei, non le altre.
+                log.warning("mail %s illeggibile, scartata", intestazione.uid, exc_info=True)
+                continue
+
+            if certa and len(correlate) > 1:
+                scelta = pick_by_title(correlate, intestazione.subject, corpo)
+                correlate, certa = ([scelta], True) if scelta else (correlate, False)
+            destinatarie = [c for c in correlate if c.awaits(intestazione)]
+            if not destinatarie:
+                continue
+
+            try:
+                # Una chiamata per mail anche quando le candidature sono due: che
+                # tipo di risposta sia non dipende da quale delle due riguarda.
                 risultato = classify(
                     provider,
-                    company=contesto.company,
-                    job_title=contesto.job_title,
+                    company=" / ".join(dict.fromkeys(c.company for c in destinatarie)),
+                    job_title=" / ".join(dict.fromkeys(c.job_title for c in destinatarie)),
                     subject=intestazione.subject,
                     body=corpo,
                     model=settings.model_classify,
                 )
-                chiamate_llm += 1
-                token_in += risultato.usage.input_tokens
-                token_out += risultato.usage.output_tokens
-                classificate.append(
-                    (intestazione, risultato.value.classification, risultato.value.summary)
+            except LLMTemporaryError as exc:
+                # Quota finita o modello giu': le prossime fallirebbero uguale,
+                # ciascuna dopo cinque tentativi.
+                errore = exc
+                rimandate |= _ids_in_attesa(da_leggere[indice:])
+                break
+            except Exception as exc:
+                errore = exc
+                rimandate |= {c.application_id for c in destinatarie}
+                log.warning("mail %s non classificata", intestazione.uid, exc_info=True)
+                continue
+            chiamate_llm += 1
+            token_in += risultato.usage.input_tokens
+            token_out += risultato.usage.output_tokens
+            esiti.append(
+                (
+                    intestazione,
+                    [c.application_id for c in destinatarie],
+                    certa,
+                    risultato.value.classification,
+                    risultato.value.summary,
                 )
-            if classificate:
-                esiti[contesto.application_id] = classificate
+            )
             _step(
-                30 + int(55 * (indice + 1) / len(contesti)),
-                f"{contesto.company}: {len(classificate)} mail nuove",
+                30 + int(55 * (indice + 1) / len(da_leggere)),
+                f"{indice + 1} mail lette su {len(da_leggere)}",
             )
     finally:
         mailbox.close()
 
     _step(88, "salvo gli stati aggiornati")
     ora = utcnow()
-    mail_nuove = 0
+    mail_dubbie = 0
     cambi_stato = 0
-    controllate_id = {c.application_id for c in contesti}
     promemoria_dovuti: list[Any] = []
 
     with session_scope() as session:
@@ -1026,28 +1069,41 @@ def run_email_check(
             output_tokens=token_out,
         )
 
-        for application_id, classificate in esiti.items():
-            riga = session.get(Application, application_id)
-            if riga is None:  # pragma: no cover - difensivo, non sparisce fra le due sessioni
-                continue
-            for intestazione, classe, riassunto in sorted(classificate, key=lambda t: t[0].date):
-                mail_nuove += 1
-                precedente = riga.status
-                riga.status = next_status(riga.status, classe)
+        for intestazione, destinatari, certa, classe, riassunto in sorted(
+            esiti, key=lambda e: e[0].date
+        ):
+            mail_dubbie += not certa
+            for application_id in destinatari:
+                riga = session.get(Application, application_id)
+                if riga is None:  # pragma: no cover - difensivo, non sparisce fra le due sessioni
+                    continue
+                nota = (
+                    riassunto
+                    if certa
+                    else f"Abbinamento incerto, stato non modificato: {riassunto}"
+                )
+                payload: dict[str, Any] = {
+                    "message_id": intestazione.message_id,
+                    "from": intestazione.sender,
+                    "subject": intestazione.subject,
+                    "classification": classe.value,
+                }
+                if not certa:
+                    # Letto da ``_inviata``: una risposta nello stesso thread non
+                    # deve diventare certa perche' il dubbio e' stato registrato.
+                    payload["uncertain"] = True
                 session.add(
                     ApplicationEvent(
                         application_id=riga.id,
                         event_type=ApplicationEventType.EMAIL_RECEIVED,
                         occurred_at=intestazione.date,
-                        note=riassunto[:500],
-                        payload={
-                            "message_id": intestazione.message_id,
-                            "from": intestazione.sender,
-                            "subject": intestazione.subject,
-                            "classification": classe.value,
-                        },
+                        note=nota[:500],
+                        payload=payload,
                     )
                 )
+                precedente = riga.status
+                if certa:
+                    riga.status = next_status(riga.status, classe)
                 if riga.status is not precedente:
                     cambi_stato += 1
                     session.add(
@@ -1062,29 +1118,21 @@ def run_email_check(
                             payload={"from": precedente.value, "to": riga.status.value},
                         )
                     )
-            riga.last_email_checked_at = ora
 
-        # Le candidature senza mail nuove hanno comunque appena avuto una
-        # ricerca che copriva la loro finestra: aggiornare il loro
-        # ``last_email_checked_at`` restringe la ricerca di domani, anche se
-        # oggi non hanno prodotto niente.
-        for application_id in controllate_id - esiti.keys():
-            riga = session.get(Application, application_id)
+        # Anche le candidature senza mail nuove hanno appena avuto una ricerca
+        # che copriva la loro finestra: aggiornare ``last_email_checked_at``
+        # restringe quella di domani. Quelle rimandate no, e nemmeno il
+        # promemoria: la risposta che manca potrebbe essere fra le non lette.
+        controllate: list[tuple[Application, Job]] = []
+        for contesto in in_attesa:
+            if contesto.application_id in rimandate:
+                continue
+            riga = session.get(Application, contesto.application_id)
             if riga is not None:
                 riga.last_email_checked_at = ora
+                controllate.append((riga, job_di[riga.id]))
 
-        candidature_e_job = (
-            session.query(Application, Job)
-            .join(Match, Match.id == Application.match_id)
-            .join(Job, Job.id == Match.job_id)
-            .filter(Application.id.in_(controllate_id))
-            .all()
-        )
-        # ``Row`` di SQLAlchemy si comporta come una tupla ma non e' tipizzato
-        # come tale: la comprensione lo rende esplicito per mypy, non solo per
-        # il runtime, che gia' funzionerebbe senza.
-        coppie = [(candidatura, job) for candidatura, job in candidature_e_job]
-        promemoria_dovuti = find_due(coppie, tracking=tracking, now=ora)
+        promemoria_dovuti = find_due(controllate, tracking=tracking, now=ora)
         for dovuto in promemoria_dovuti:
             riga = session.get(Application, dovuto.application_id)
             if riga is not None:
@@ -1104,21 +1152,31 @@ def run_email_check(
         try:
             promemoria = send_followup_reminders(tracking, promemoria_dovuti, settings)
             promemoria_inviati = promemoria.count if promemoria else 0
-        except MailError as exc:
-            errore_promemoria = str(exc)
-            log.warning("promemoria di follow-up non inviato: %s", exc)
+        except Exception as exc:
+            errore_promemoria = _errore_leggibile(exc)
+            log.warning("promemoria di follow-up non inviato: %s", exc, exc_info=True)
 
     log.info(
-        "controllo email: %d candidature, %d mail nuove, %d cambi di stato, %d promemoria",
-        len(contesti),
-        mail_nuove,
+        "controllo email: %d candidature, %d mail nuove (%d dubbie), %d cambi di stato, "
+        "%d promemoria",
+        len(in_attesa),
+        len(esiti),
+        mail_dubbie,
         cambi_stato,
         promemoria_inviati,
     )
+    if errore is not None:
+        # Ritentabile: quello che e' stato letto e' salvato, quindi una seconda
+        # presa riparte dalle mail rimaste e non ne paga due volte nessuna.
+        raise TaskError(
+            f"controllo posta incompleto: {_errore_leggibile(errore)}. "
+            f"Mail salvate: {len(esiti)}; le altre si leggono al prossimo controllo."
+        ) from errore
     return {
         "attivo": True,
-        "candidature_controllate": len(contesti),
-        "mail_nuove": mail_nuove,
+        "candidature_controllate": len(in_attesa),
+        "mail_nuove": len(esiti),
+        "mail_dubbie": mail_dubbie,
         "cambi_stato": cambi_stato,
         "promemoria_dovuti": len(promemoria_dovuti),
         "promemoria_inviati": promemoria_inviati,
@@ -1126,22 +1184,38 @@ def run_email_check(
     }
 
 
-def _contesto_per(candidatura: Application, job: Job) -> _CandidaturaInAttesa | None:
-    riferimento = candidatura.last_email_checked_at or candidatura.submitted_at
-    if riferimento is None:  # pragma: no cover - lo stato "in attesa" lo implica gia'
+def _ids_in_attesa(mail: list[tuple[EmailHeader, list[SentApplication], bool]]) -> set[int]:
+    return {c.application_id for h, correlate, _ in mail for c in correlate if c.awaits(h)}
+
+
+def _inviata(candidatura: Application, job: Job) -> SentApplication | None:
+    """Quel poco che serve della candidatura per la fase IMAP+LLM.
+
+    Letta dentro una sessione e usata fuori: la fase lenta (una connessione
+    IMAP piu' un giudizio LLM per ogni mail nuova) non deve tenerne una
+    aperta, stesso motivo delle "tre transazioni separate" di ``generate_cv``.
+    """
+    from .tracking.followup import WAITING_STATUSES
+    from .tracking.imap_reader import SentApplication
+
+    if candidatura.submitted_at is None:  # pragma: no cover - lo esclude gia' la query
         return None
-    known = frozenset(
-        str(evento.payload.get("message_id"))
-        for evento in candidatura.events
-        if evento.event_type is ApplicationEventType.EMAIL_RECEIVED
-        and evento.payload
-        and evento.payload.get("message_id")
-    )
-    return _CandidaturaInAttesa(
+    certi: set[str] = set()
+    incerti: set[str] = set()
+    for evento in candidatura.events:
+        if evento.event_type is not ApplicationEventType.EMAIL_RECEIVED or not evento.payload:
+            continue
+        message_id = evento.payload.get("message_id")
+        if message_id:
+            (incerti if evento.payload.get("uncertain") else certi).add(str(message_id))
+    return SentApplication(
         application_id=candidatura.id,
         job_title=job.title,
         company=job.company,
         company_normalized=job.company_normalized,
-        since=riferimento.date(),
-        known_message_ids=known,
+        waiting=candidatura.status in WAITING_STATUSES,
+        submitted=candidatura.submitted_at.date(),
+        since=(candidatura.last_email_checked_at or candidatura.submitted_at).date(),
+        known_message_ids=frozenset(certi),
+        uncertain_message_ids=frozenset(incerti),
     )
