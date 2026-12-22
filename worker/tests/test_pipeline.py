@@ -705,3 +705,23 @@ def test_una_chiave_troppo_lunga_non_fa_collidere_annunci_diversi() -> None:
     assert max(len(a), len(b), len(altrove)) <= 600
     # La dedup taglia la città dopo l'ultima barra: il resto deve restare uguale.
     assert a.rpartition("|")[0] == altrove.rpartition("|")[0]
+
+
+# --- linguaggi fatti di punteggiatura -----------------------------------------
+
+
+def test_c_cpp_csharp_e_fsharp_restano_annunci_distinti() -> None:
+    """Con estratti brevi uno dei due spariva: stessa chiave "acme|c developer|milano"."""
+    annunci = [
+        _normalized(external_id=titolo, title=titolo, location="Milano")
+        for titolo in ("C Developer", "C++ Developer", "C# Developer", "F# Developer")
+    ]
+    assert len({a.canonical_key for a in annunci}) == 4
+    assert len(dedup.group(annunci)) == 4
+
+
+def test_la_grafia_del_linguaggio_non_cambia_la_chiave_delle_altre_parole() -> None:
+    assert norm.canonical_key("Acme", "Sviluppatore C#/.NET", None) == (
+        "acme|sviluppatore csharp net|"
+    )
+    assert norm.canonical_key("Acme", "Rif. ABC#12", None) == "acme|rif abc 12|"

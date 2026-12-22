@@ -26,7 +26,14 @@ from ..models.enums import AtsType, ContractType, Seniority, WorkMode
 from ..sources.base import RawJob
 from . import salary as salary_mod
 from .places import display_city, names_province, region_name
-from .text import content_hash, html_to_text, normalize_company, normalize_key, simhash
+from .text import (
+    content_hash,
+    html_to_text,
+    normalize_company,
+    normalize_key,
+    simhash,
+    spell_languages,
+)
 
 #: Un luogo: ``(città, regione, paese)``. Ogni pezzo può mancare.
 type Place = tuple[str | None, str | None, str | None]
@@ -157,7 +164,7 @@ def canonical_key(company: str, title: str, city: str | None) -> str:
     Non include la fonte, ovviamente: serve proprio a far collidere lo stesso
     annuncio visto da fonti diverse.
     """
-    ruolo = "|".join((normalize_company(company), normalize_key(title)))
+    ruolo = "|".join((normalize_company(company), normalize_key(spell_languages(title))))
     # Ruolo e città hanno ciascuno il suo tetto: la dedup taglia la chiave
     # all'ultima barra, e la parte del ruolo non deve dipendere dalla città.
     spazio_citta = _length(Job.city)

@@ -61,6 +61,21 @@ def normalize_key(value: str | None) -> str:
     return " ".join(_WORD.findall(ascii_only.lower()))
 
 
+#: Linguaggi il cui nome sta nella punteggiatura, che ``normalize_key`` butta via.
+_CPP = re.compile(r"(?<![a-z0-9])c\+\+", re.IGNORECASE)
+_SHARP = re.compile(r"(?<![a-z0-9])([cf])#", re.IGNORECASE)
+
+
+def spell_languages(title: str) -> str:
+    """ "C++" -> "cpp", "C#" -> "csharp", "F#" -> "fsharp", per la chiave del titolo.
+
+    Senza, "C# Developer", "C++ Developer" e "C Developer" hanno la stessa chiave
+    e nella stessa azienda uno nasconde gli altri. Toccandole, serve una migration
+    che riscriva ``job.canonical_key`` (vedi ``c5a90d3f17e8``).
+    """
+    return _SHARP.sub(r"\1sharp", _CPP.sub("cpp", title))
+
+
 #: Suffissi societari da togliere prima di confrontare due nomi d'azienda:
 #: "Acme S.r.l." su un portale e "Acme" su un altro sono la stessa azienda.
 _COMPANY_SUFFIXES = frozenset(
