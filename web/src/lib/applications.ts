@@ -209,6 +209,8 @@ export type StatoInvio = {
   provaAVuoto: boolean;
   /** Da aprire a mano quando non c'è un form (Tier C). */
   linkAnnuncio: string;
+  /** L'indirizzo che il worker apre e compila, `null` se non c'è un form diretto. */
+  linkForm: string | null;
 };
 
 /**
@@ -271,6 +273,8 @@ export async function getStatoInvio(matchId: number): Promise<StatoInvio | null>
     primaVoltaPerQuestaAzienda: (precedenti[0]?.n ?? 0) === 0,
     provaAVuoto: riga.wasDryRun,
     linkAnnuncio: riga.applyUrl ?? riga.url,
+    // `||` come il router del worker: un link vuoto è un Tier C, non un form.
+    linkForm: riga.applyUrl || null,
   };
 }
 
