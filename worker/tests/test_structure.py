@@ -255,3 +255,31 @@ def test_an_impossible_month_is_not_accepted() -> None:
 def test_certification_dates_are_normalised_too() -> None:
     data = _normalize({"certifications": [{"issued": "2023", "expires": "12/2026"}]})
     assert data["certifications"][0] == {"issued": "2023-01", "expires": "2026-12"}
+
+
+@pytest.mark.parametrize("sezione", ["experiences", "education"])
+def test_un_anno_di_fine_uguale_a_quello_di_inizio_non_va_a_gennaio(sezione: str) -> None:
+    """«06/2022 - 2022»: la convenzione di gennaio metteva la fine prima
+    dell'inizio e faceva fallire l'intera estrazione. Il mese non e' dichiarato:
+    si tiene il minimo compatibile, senza allungare la durata, e lo si dice."""
+    avvisi: list[str] = []
+    data = _normalize({sezione: [{"start": "06/2022", "end": "2022"}]}, avvisi)
+
+    assert data[sezione][0] == {"start": "2022-06", "end": "2022-06"}
+    assert any("2022-06" in a for a in avvisi), "va controllato a mano: deve comparire"
+
+
+@pytest.mark.parametrize(
+    ("inizio", "fine", "atteso"),
+    [
+        ("06/2022", "2023", "2023-01"),  # anno diverso: resta la convenzione
+        ("2022", "2022", "2022-01"),
+        ("06/2022", "01/2022", "2022-01"),  # un mese scritto non si corregge
+    ],
+)
+def test_le_altre_date_di_fine_restano_come_prima(inizio: str, fine: str, atteso: str) -> None:
+    avvisi: list[str] = []
+    data = _normalize({"experiences": [{"start": inizio, "end": fine}]}, avvisi)
+
+    assert data["experiences"][0]["end"] == atteso
+    assert avvisi == []
