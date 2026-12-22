@@ -14,7 +14,7 @@ import logging
 import time
 import uuid
 from collections import Counter
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 
 from sqlalchemy import ColumnElement, delete, exists, func, or_, select, update
@@ -262,8 +262,12 @@ def collect(
     settings: Settings | None = None,
     progress: Progress | None = None,
     boards: Sequence[Board] = (),
+    noti: Mapping[str, frozenset[str]] | None = None,
 ) -> tuple[list[NormalizedJob], list[SourceOutcome]]:
     """Interroga le fonti indicate. Nessuna scrittura sul database.
+
+    ``noti`` sono gli ``external_id`` già in database, per slug della fonte: li
+    ricevono solo gli adapter con ``usa_noti``, per non rifare una GET per annuncio.
 
     ``boards`` sono le righe della tabella ``board``: ogni adapter ATS riceve le
     seguite del suo tipo, le altre (in pausa, proposte, in attesa) non si leggono.
@@ -298,6 +302,9 @@ def collect(
                     and b.ats_type == adapter.ats_type
                     and b.status == BoardStatus.FOLLOWED
                 }
+            adapter.noti = (
+                (noti or {}).get(source.adapter, frozenset()) if adapter.usa_noti else frozenset()
+            )
 
             with adapter.new_client() as http:
                 try:
@@ -394,6 +401,27 @@ def _load_known(session: Session, jobs: Iterable[NormalizedJob], linked: set[int
         )
         for r in righe
     ]
+
+
+def _external_id_noti(session: Session, sources: Sequence[Source]) -> dict[str, frozenset[str]]:
+    """Gli ``external_id`` già in database, per le sole fonti che li usano.
+
+    Scaduti compresi: la riga resta con ``is_active = false``, ed è proprio per
+    questo che un annuncio ancora online non deve costare di nuovo la sua GET.
+    """
+    noti: dict[str, frozenset[str]] = {}
+    adapter = all_adapter_classes()
+    for source in sources:
+        # ``.get`` e non ``get_adapter_class``: una fonte sconosciuta deve cadere da
+        # sola dentro ``collect``, non far saltare la raccolta di tutte le altre.
+        cls = adapter.get(source.adapter)
+        if cls is not None and cls.usa_noti:
+            noti[source.adapter] = frozenset(
+                session.scalars(
+                    select(JobSourceLink.external_id).where(JobSourceLink.source_id == source.id)
+                )
+            )
+    return noti
 
 
 def _load_links(
@@ -945,7 +973,12 @@ def ingest(
 
     boards = list(session.scalars(select(Board)))
     raccolti, report.outcomes = collect(
-        attive, query, get_settings(), progress=fascia(progress, 0, 85), boards=boards
+        attive,
+        query,
+        get_settings(),
+        progress=fascia(progress, 0, 85),
+        boards=boards,
+        noti=_external_id_noti(session, attive),
     )
     avanza(progress, 90, "unisco i duplicati")
     if not dry_run:

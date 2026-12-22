@@ -315,6 +315,15 @@ class SearchQuery:
     cities: tuple[str, ...] = ()
 
 
+#: Un guasto temporaneo (429, 5xx, timeout) si ritenta con backoff; uno definitivo no.
+_ritenta = retry(
+    retry=retry_if_exception_type(SourceTemporaryError),
+    wait=wait_exponential(multiplier=1, min=2, max=20),
+    stop=stop_after_attempt(4),
+    reraise=True,
+)
+
+
 @dataclass
 class HttpClient:
     """Client HTTP con limite di frequenza e retry, condiviso da tutti gli adapter.
@@ -361,16 +370,12 @@ class HttpClient:
     def post_json(self, url: str, payload: Mapping[str, Any]) -> Any:
         return self._request("POST", url, json=payload)
 
+    @_ritenta
     def get_text(self, url: str, params: Mapping[str, Any] | None = None) -> str:
         response = self._send("GET", url, params=params)
         return response.text
 
-    @retry(
-        retry=retry_if_exception_type(SourceTemporaryError),
-        wait=wait_exponential(multiplier=1, min=2, max=20),
-        stop=stop_after_attempt(4),
-        reraise=True,
-    )
+    @_ritenta
     def _request(self, method: str, url: str, **kwargs: Any) -> Any:
         response = self._send(method, url, **kwargs)
         try:
@@ -428,6 +433,9 @@ class SourceAdapter(ABC):
     default_rate_limit_per_min: ClassVar[int] = 30
     #: Tetto di chiamate al giorno imposto dal piano gratuito, se ce n'e' uno.
     default_daily_budget: ClassVar[int | None] = None
+    #: ``True`` se la fonte spende una richiesta per ogni annuncio *nuovo* e ha quindi
+    #: bisogno di sapere quali ``external_id`` sono gia' in database.
+    usa_noti: ClassVar[bool] = False
 
     def __init__(
         self,
@@ -447,6 +455,9 @@ class SourceAdapter(ABC):
         #: messaggio se e' caduta. Per gli ATS una ricerca e' una board, e da qui
         #: la raccolta conta i giri falliti di ciascuna.
         self.ricerche: dict[str, str | None] = {}
+        #: ``external_id`` gia' in database per questa fonte (anche degli scaduti:
+        #: la riga resta). Li passa la raccolta, e solo se ``usa_noti``.
+        self.noti: frozenset[str] = frozenset()
 
     @abstractmethod
     def fetch(self, query: SearchQuery, http: HttpClient) -> Iterator[RawJob]:

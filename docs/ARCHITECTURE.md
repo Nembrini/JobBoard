@@ -836,6 +836,7 @@ dieci occasioni di farli.
 | Remotive | nessuna | remote worldwide | Tre chiamate per categoria, filtro in locale |
 | RemoteOK | nessuna | remote worldwide | I ToS chiedono di citare la fonte e linkare l'annuncio |
 | Greenhouse, Lever, Ashby, Workable | nessuna | board delle aziende seguite | **Le fonti migliori**: descrizione completa e link al form vero |
+| SuccessFactors | nessuna | siti di carriere delle aziende seguite | Feed Google Jobs; la data costa una GET per annuncio nuovo |
 
 Tre trappole trovate provandole, tutte silenziose:
 
@@ -888,6 +889,52 @@ che nessuno ricorda di riaccendere.
 Ogni annuncio letto da una board ha `publisher` «Sito aziendale», qualunque ATS ci sia
 dietro: la colonna Fonte dice dove vive l'annuncio, l'ATS resta in `ats_type` e decide
 come ci si candida.
+
+### SuccessFactors: il feed dice quasi tutto, tranne la data e la RAL (dicembre 2026)
+
+Ogni sito di carriere SAP SuccessFactors (Career Site Builder) pubblica
+`/googlefeed.xml`: tutti gli annunci in una GET, descrizione completa compresa, senza
+chiave. Sta spesso su un dominio aziendale (`career.technoprobe.com`), quindi l'URL da
+solo non basta a riconoscerlo: `verify_board` scarica la pagina, cerca gli asset
+`rmkcdn.successfactors.com`, e conferma con il feed (200, un RSS, almeno un `g:id`). Il
+token della board è l'host, e l'`external_id` è `{host}:{g:id}`. Misure e controprove
+in `research_notes/Ricerca ampia/successfactors_technoprobe.md`.
+
+**La data costa una GET per annuncio.** Il feed non ha date: `g:expiration_date` è un
+valore a scorrimento, trenta giorni dopo la lettura e uguale su tutti gli annunci, e il
+`lastmod` della sitemap è identico su tutti (la data dell'ultima indicizzazione, non
+della pubblicazione). L'unica data vera è `<meta itemprop="datePosted">` sulla pagina
+dell'annuncio, nel formato di `Date.toString()` di Java. Per non scaricare a ogni run
+tutte le pagine, la raccolta passa all'adapter gli `external_id` già in database per
+quella fonte (`usa_noti`, scaduti compresi perché la riga resta) e la GET parte solo per
+gli annunci nuovi, e solo dopo il filtro sul titolo. Un annuncio la cui pagina non
+risponde al primo giro resta senza data: alla run dopo è già noto.
+
+**`g:salary` non conta.** Su Technoprobe non coincide con la forbice scritta nel testo
+(Osnago: 50.000 contro «30.000€ - 45.000€»), in vari annunci non è nemmeno il massimo
+della forbice, e in quattro c'è senza che il testo dica alcuna cifra. Non si sa da dove
+venga. Per la regola della RAL (§ «Regola sulla retribuzione» in `CLAUDE.md`) vale come
+non dichiarato: si dichiara solo la forbice che l'annuncio scrive accanto alla parola
+«retribuzione» (o RAL, stipendio, salary). Al parser si passa la sola espressione
+monetaria con la valuta attaccata (`€`, `euro`), mai la riga intera, perché il parser
+prende il primo numero che trova: «retribuzione da definire» seguita da «Buono pasto 7€»
+diventava una RAL di 7 euro l'ora. Si scarta un importo in una riga di buoni, welfare o
+benefit, e uno che letto da solo non è una cifra annua (sotto i 10.000). Il prezzo è che
+una RAL scritta solo al mese risulta «n.d.»: un falso negativo costa poco, una cifra
+inventata nella colonna RAL la rende inservibile.
+
+Il riconoscimento usa l'host incollato, non quello dopo un eventuale redirect: un URL
+come `www.azienda.it/careers` che rimanda al sito SuccessFactors finisce «in attesa», e
+va incollato l'indirizzo del sito di carriere. Un sito che non risponde (DNS, 5xx,
+timeout) fa ritentare `verify_board`; all'ultimo tentativo la board va «in attesa» con il
+motivo, invece di restare «da verificare» senza spiegazione.
+
+La descrizione arriva escapata due volte (HTML dentro un CDATA che lo riporta già
+escapato): dopo il parsing XML serve un secondo `html.unescape`. Il titolo ripete il
+luogo fra parentesi, `SOFTWARE ENGINEER (Osnago, LC, IT)`, e lo perde solo se è proprio
+quello di `g:location`. In `g:location` la seconda posizione è la sigla di provincia per
+l'Italia e il paese all'estero (`Cabuyao - Laguna, PH, 4025`): conta solo quando la terza
+non è un codice di due lettere.
 
 ### Il filtro per parole chiave confronta parole, non frasi
 

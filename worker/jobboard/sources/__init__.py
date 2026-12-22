@@ -5,7 +5,16 @@ da sé con ``@register``. Aggiungerne uno significa creare il modulo e aggiunger
 all'elenco qui sotto — non c'è nessun altro posto da toccare.
 """
 
-from . import adzuna, arbeitnow, ats, jooble, jsearch, remoteok, remotive  # noqa: F401
+from . import (  # noqa: F401
+    adzuna,
+    arbeitnow,
+    ats,
+    jooble,
+    jsearch,
+    remoteok,
+    remotive,
+    successfactors,
+)
 from .base import (
     HttpClient,
     RawJob,

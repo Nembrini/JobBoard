@@ -180,6 +180,40 @@ def test_la_raccolta_legge_solo_le_board_seguite_del_suo_ats(
     assert esito.ricerche == {"prima": None, "rotta": "lever/rotta: HTTP 404"}
 
 
+class _LeverCheVedeINoti(_LeverSenzaRete):
+    usa_noti = True
+
+    def fetch_board(self, token: str, http: HttpClient) -> Iterator[RawJob]:
+        yield RawJob(
+            source=self.slug,
+            external_id=f"{token}:1",
+            title="Visti: " + ",".join(sorted(self.noti)),
+            company="X",
+            url="https://x/1",
+        )
+
+
+class _LeverCheLeggeNoti(_LeverCheVedeINoti):
+    """Legge ``self.noti`` come l'altra, ma non li ha chiesti: devono arrivarle vuoti."""
+
+    usa_noti = False
+
+
+def test_la_raccolta_passa_i_noti_solo_agli_adapter_che_li_usano(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fonte = Source(adapter="lever", display_name="Lever", enabled=True, config={})
+    noti = {"lever": frozenset({"prima:9"})}
+
+    monkeypatch.setattr("jobboard.pipeline.ingest.get_adapter_class", lambda _s: _LeverCheVedeINoti)
+    [con], _ = collect([fonte], QUERY_TUTTO, SETTINGS, boards=[_board("prima")], noti=noti)
+    assert con.title == "Visti: prima:9"
+
+    monkeypatch.setattr("jobboard.pipeline.ingest.get_adapter_class", lambda _s: _LeverCheLeggeNoti)
+    [senza], _ = collect([fonte], QUERY_TUTTO, SETTINGS, boards=[_board("prima")], noti=noti)
+    assert senza.title == "Visti:"
+
+
 def test_una_board_caduta_conta_i_giri_e_una_che_risponde_si_azzera() -> None:
     """Nessuna pausa automatica: la board resta seguita e mostra l'errore."""
     guarita = _board("prima", failed_runs=2, last_error="lever/prima: HTTP 503")
@@ -255,7 +289,9 @@ def test_lever_non_espone_il_nome_e_resta_quello_del_token() -> None:
 
 def test_un_url_senza_ats_noto_va_in_attesa() -> None:
     board = Board(url="https://www.technoprobe.com/careers", status=BoardStatus.TO_VERIFY)
-    assert _verifica(board) == []
+    # Una sola GET: la pagina, per vedere se e' SuccessFactors su dominio aziendale.
+    chiamate = _verifica(board, lambda _: httpx.Response(404, text="no"))
+    assert chiamate == ["https://www.technoprobe.com/careers"]
     assert (board.status, board.ats_type, board.token) == (
         BoardStatus.PENDING,
         AtsType.UNKNOWN,

@@ -51,6 +51,15 @@ def raccogli(adapter: Any, risponde: Risposta, query: SearchQuery = QUERY) -> li
         return list(adapter.fetch(query, http))
 
 
+def test_get_text_ritenta_un_503_come_le_chiamate_json(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    risposte = iter([httpx.Response(503, text="giu"), httpx.Response(200, text="<rss/>")])
+
+    with client(lambda _: next(risposte)) as http:
+        assert http.get_text("https://x/feed.xml") == "<rss/>"
+        assert http.calls == 2
+
+
 # --- board ATS: guasti --------------------------------------------------------
 
 

@@ -93,10 +93,21 @@ class TaskError(RuntimeError):
 class Contesto:
     """Quello che un gestore riceve: il payload e un modo per dire a che punto e'."""
 
-    def __init__(self, task_id: int, task_type: TaskType, payload: dict[str, Any]) -> None:
+    def __init__(
+        self,
+        task_id: int,
+        task_type: TaskType,
+        payload: dict[str, Any],
+        attempts: int = 1,
+        max_attempts: int = 1,
+    ) -> None:
         self.task_id = task_id
         self.task_type = task_type
         self.payload = payload
+        #: Tentativo in corso e massimo: all'ultimo un gestore non puo' piu' contare
+        #: su un nuovo giro e deve lasciare uno stato che la dashboard sappia mostrare.
+        self.attempts = attempts
+        self.max_attempts = max_attempts
 
     def avanza(self, percentuale: int, messaggio: str) -> None:
         """Aggiorna la barra in dashboard, in una transazione tutta sua.
@@ -196,7 +207,9 @@ def claim(session: Session, tipi: tuple[TaskType, ...] | None = None) -> Contest
     riga.progress = 0
     riga.progress_message = "in avvio"
 
-    return Contesto(riga.id, riga.task_type, dict(riga.payload or {}))
+    return Contesto(
+        riga.id, riga.task_type, dict(riga.payload or {}), riga.attempts, riga.max_attempts
+    )
 
 
 def _concludi(task_id: int, risultato: dict[str, Any]) -> None:

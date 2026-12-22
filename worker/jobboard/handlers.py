@@ -794,7 +794,9 @@ def verify_board(ctx: Contesto) -> dict[str, Any]:
         if board is None:
             raise TaskError(f"board {board_id} inesistente", definitivo=True)
         with HttpClient() as http:
-            verifica_board(board, http, get_settings())
+            verifica_board(
+                board, http, get_settings(), ultimo_tentativo=ctx.attempts >= ctx.max_attempts
+            )
 
         # Senza no_autoflush la query scriverebbe prima ATS e token della board,
         # e contro una gemella cadrebbe sul vincolo unico prima di trovarla.
@@ -820,22 +822,50 @@ def verify_board(ctx: Contesto) -> dict[str, Any]:
         }
 
 
-def verifica_board(board: Board, http: HttpClient, settings: Settings) -> None:
+def verifica_board(
+    board: Board, http: HttpClient, settings: Settings, *, ultimo_tentativo: bool = False
+) -> None:
     """ATS, token, nome e stato di una board, a partire dal suo URL.
+
+    All'``ultimo_tentativo`` un guasto temporaneo non si rilancia piu': il task
+    resterebbe FAILED con la board «da verificare» e nessun messaggio. Diventa «in
+    attesa» con il motivo in ``last_error``, che la pagina «Aziende» mostra.
 
     Solo se e' ancora «da verificare»: una board messa in pausa mentre il worker
     era spento resta in pausa, perche' quella e' una scelta di Filippo.
     """
-    from .sources import SourceError, get_adapter_class
+    from .sources import SourceError, SourceTemporaryError, get_adapter_class
     from .sources.ats import AtsBoardAdapter, riconosci_board
+    from .sources.successfactors import riconosci_successfactors
 
     if board.status != BoardStatus.TO_VERIFY:
         return
 
     riconosciuto = riconosci_board(board.url)
-    # Qui il riconoscimento che scarica la pagina (SuccessFactors su dominio
-    # aziendale, ticket 08), quando l'URL da solo non basta.
     if riconosciuto is None:
+        # Un sito SuccessFactors su dominio aziendale si riconosce solo scaricando
+        # la pagina. Un guasto temporaneo si rilancia: il task torna in coda e la
+        # board resta «da verificare» invece di finire «in attesa» per un 503
+        # passeggero. Solo all'ultimo giro si arrende.
+        try:
+            sf = riconosci_successfactors(board.url, http)
+        except SourceTemporaryError as exc:
+            if not ultimo_tentativo:
+                raise
+            board.ats_type = AtsType.UNKNOWN
+            board.token = None
+            board.status = BoardStatus.PENDING
+            board.last_error = f"riconoscimento non riuscito: {exc}"
+            return
+        if sf is not None:
+            board.ats_type = AtsType.SUCCESSFACTORS
+            board.token, nome = sf
+            board.status = BoardStatus.FOLLOWED
+            board.last_error = None
+            # Il nome del feed e' un ripiego: quello corretto da Filippo resta.
+            if not board.company and nome:
+                board.company = nome
+            return
         board.ats_type = AtsType.UNKNOWN
         board.token = None
         board.status = BoardStatus.PENDING

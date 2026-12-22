@@ -165,6 +165,7 @@ const ATS: Partial<Record<BoardVista["atsType"], string>> = {
   lever: "Lever",
   ashby: "Ashby",
   workable: "Workable",
+  successfactors: "SuccessFactors",
 };
 
 function Intestazione({

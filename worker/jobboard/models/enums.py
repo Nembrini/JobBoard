@@ -79,6 +79,9 @@ class AtsType(StrEnum):
     WORKABLE = "workable"
     RECRUITEE = "recruitee"
     SMARTRECRUITERS = "smartrecruiters"
+    #: SAP SuccessFactors, Career Site Builder: il token e' l'host del sito di
+    #: carriere, perche' non c'e' nessun nome aziendale nell'URL.
+    SUCCESSFACTORS = "successfactors"
     WORKDAY = "workday"
     TALEO = "taleo"
     OTHER = "other"
