@@ -333,6 +333,40 @@ _SENIORITY_PATTERNS: tuple[tuple[Seniority, str], ...] = (
 _SENIORITIES = tuple((livello, re.compile(p, re.IGNORECASE)) for livello, p in _SENIORITY_PATTERNS)
 
 
+#: I gradi dello stesso mestiere: un testo che ne nomina due li accetta entrambi.
+#: Il "mid" da solo conta solo qui, e "Mid-Senior" è un'etichetta sola.
+_GRADI = tuple(
+    re.compile(p, re.IGNORECASE)
+    for p in (
+        *(p for v, p in _SENIORITY_PATTERNS if v in (Seniority.INTERN, Seniority.JUNIOR)),
+        *(p for v, p in _SENIORITY_PATTERNS if v is Seniority.SENIOR),
+        r"\b(mid(?![- ]?senior)|intermediate|middle)\b",
+    )
+)
+#: "Senior/Lead", "Senior or Tech Lead": anche un grado e un ruolo in alternativa.
+_ALTERNATIVA = re.compile(
+    r"\b(?:mid|senior|sr)\.?\s*(?:/|\||\bor\b|\bo\b)\s*(?:(?:tech|team)\s+)?"
+    r"(?:lead|principal|staff|architect)\b",
+    re.IGNORECASE,
+)
+
+
+def _level(testo: str) -> Seniority | None:
+    """Il livello nominato: ``None`` se il testo tace, ``UNKNOWN`` se ne ammette più d'uno.
+
+    ``UNKNOWN`` è l'unico valore che il filtro sul livello non scarta mai.
+    """
+    livelli = [livello for livello, pattern in _SENIORITIES if pattern.search(testo)]
+    if (
+        sum(bool(grado.search(testo)) for grado in _GRADI) > 1
+        or _ALTERNATIVA.search(testo)
+        # "Junior Project Manager": il ruolo non dice il livello.
+        or (Seniority.JUNIOR in livelli and {Seniority.LEAD, Seniority.PRINCIPAL} & set(livelli))
+    ):
+        return Seniority.UNKNOWN
+    return livelli[0] if livelli else None
+
+
 def seniority(job: RawJob) -> Seniority:
     """Livello dichiarato dalla fonte, altrimenti dedotto dal titolo.
 
@@ -340,12 +374,8 @@ def seniority(job: RawJob) -> Seniority:
     scelta di marketing: "Senior" nel titolo di un annuncio che poi chiede due
     anni di esperienza succede di continuo.
     """
-    if job.seniority_hint:
-        for livello, pattern in _SENIORITIES:
-            if pattern.search(job.seniority_hint):
-                return livello
-    for livello, pattern in _SENIORITIES:
-        if pattern.search(job.title):
+    for testo in (job.seniority_hint, job.title):
+        if testo and (livello := _level(testo)):
             return livello
     return Seniority.UNKNOWN
 

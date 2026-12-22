@@ -271,6 +271,34 @@ def test_seniority_from_title(titolo: str, atteso: Seniority) -> None:
     assert norm.seniority(_raw(title=titolo)) is atteso
 
 
+@pytest.mark.parametrize(
+    ("titolo", "atteso"),
+    [
+        # Più livelli ammessi: solo UNKNOWN non scarta nessuno.
+        ("Developer Junior/Senior", Seniority.UNKNOWN),
+        ("Junior or Senior Java Developer", Seniority.UNKNOWN),
+        ("Sviluppatore junior o senior", Seniority.UNKNOWN),
+        ("Java Developer (Junior - Mid - Senior)", Seniority.UNKNOWN),
+        ("Mid/Senior Backend Developer", Seniority.UNKNOWN),
+        ("Stage / Junior Developer", Seniority.UNKNOWN),
+        ("Junior Project Manager", Seniority.UNKNOWN),
+        ("Senior/Lead Developer", Seniority.UNKNOWN),
+        ("Senior or Tech Lead", Seniority.UNKNOWN),
+        # Un livello solo, anche se detto in due modi.
+        ("Senior Tech Lead", Seniority.LEAD),
+        ("Mid-Senior Developer", Seniority.SENIOR),
+        ("Sr. Expert Developer", Seniority.SENIOR),
+    ],
+)
+def test_un_titolo_con_piu_livelli_non_scarta(titolo: str, atteso: Seniority) -> None:
+    assert norm.seniority(_raw(title=titolo)) is atteso
+
+
+def test_anche_il_campo_della_fonte_puo_ammettere_piu_livelli() -> None:
+    job = _raw(title="Senior Developer", seniority_hint="Junior, Senior")
+    assert norm.seniority(job) is Seniority.UNKNOWN
+
+
 def test_the_source_field_beats_the_title() -> None:
     """ "Senior" nel titolo e' marketing; il campo della fonte e' un dato."""
     job = _raw(title="Senior Developer", seniority_hint="Entry level")
