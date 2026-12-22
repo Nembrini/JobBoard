@@ -772,14 +772,14 @@ def test_un_elenco_null_e_anni_con_la_virgola_non_buttano_la_valutazione() -> No
 # --- errori del provider --------------------------------------------------------
 
 
-def _gemini(*testi: str) -> GeminiProvider:
+def _gemini(*testi: str, usage: Any = None) -> GeminiProvider:
     """Il provider vero con un client finto: risponde i testi dati, in ordine."""
     provider = GeminiProvider(Settings(gemini_api_key=SecretStr("finta")))
     risposte = iter(testi)
     provider._client = SimpleNamespace(  # type: ignore[assignment]
         models=SimpleNamespace(
             generate_content=lambda **_: SimpleNamespace(
-                text=next(risposte), parsed=None, usage_metadata=None
+                text=next(risposte), parsed=None, usage_metadata=usage
             )
         )
     )
@@ -954,7 +954,7 @@ def _stadio2(
     report = MatchReport(criteria=MatchCriteria(), dry_run=db is None)
     report.ranked = _ranked(*range(1, quanti + 1))
     _run_stage2(
-        db,  # type: ignore[arg-type]
+        db or _FakeDb(),  # type: ignore[arg-type]
         report,
         report.ranked,
         make_profile(),
@@ -1110,9 +1110,67 @@ def test_una_run_caduta_a_meta_tiene_il_consumo_dei_punteggi_salvati(
     assert db.consumo == [(20, 2000, 200)]
 
 
-def test_in_dry_run_il_consumo_non_si_scrive(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_in_dry_run_si_scrive_solo_il_consumo(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Le chiamate di una prova a vuoto sono partite: si contano, e nient'altro."""
     _finge_imbuto(monkeypatch, 12)
     db = _FakeDb()
     report = _run(db, _Contatore(), dry_run=True)
-    assert report.llm_calls == 12
-    assert db.added == []
+    assert report.persisted == 0
+    assert db.added == [report.usage_log]
+    assert db._consumo() == [(12, 1200, 120)]
+
+
+def test_in_dry_run_una_run_caduta_a_meta_tiene_il_consumo(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _finge_imbuto(monkeypatch, 30)
+    db = _FakeDb()
+    with pytest.raises(ConnectionError):
+        _run(db, _Contatore(fino_a=23), dry_run=True)
+    assert db.consumo == [(20, 2000, 200)]
+    assert db.salvati == set()
+
+
+# --- il consumo degli annunci andati in errore ------------------------------------
+
+
+_TOKEN = SimpleNamespace(prompt_token_count=100, candidates_token_count=10)
+
+
+@pytest.mark.parametrize(
+    ("metodo", "testo"),
+    [
+        ("generate_text", ""),
+        ("generate_structured", ""),
+        ("generate_structured", "{"),
+        ("generate_json", ""),
+        ("generate_json", "{"),
+        ("generate_json", "[]"),
+    ],
+)
+def test_una_risposta_inutilizzabile_porta_con_se_il_consumo(metodo: str, testo: str) -> None:
+    """Il modello ha risposto, quindi i token sono spesi anche se la risposta si butta."""
+    provider = _gemini(testo, usage=_TOKEN)
+    schema = () if metodo == "generate_text" else (JobAssessment,)
+    with pytest.raises(LLMError) as errore:
+        getattr(provider, metodo)("prompt", *schema, model="m")
+    assert errore.value.usage == LLMUsage("m", 100, 10)
+
+
+def test_gli_annunci_in_errore_contano_nel_consumo(monkeypatch: pytest.MonkeyPatch) -> None:
+    buona = _assessment().model_dump_json()
+    provider = _gemini(buona, buona[:40], buona, usage=_TOKEN)
+    report = _stadio2(monkeypatch, 3, provider, None)
+    assert [job_id for job_id, _ in report.errors] == [2]
+    assert (report.llm_calls, report.input_tokens, report.output_tokens) == (3, 300, 30)
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_una_run_di_soli_errori_lascia_la_riga_di_consumo(
+    monkeypatch: pytest.MonkeyPatch, dry_run: bool
+) -> None:
+    _finge_imbuto(monkeypatch, 2)
+    db = _FakeDb()
+    report = _run(db, _gemini("{", "{", usage=_TOKEN), dry_run=dry_run)
+    assert report.scored == []
+    assert db._consumo() == [(2, 200, 20)]

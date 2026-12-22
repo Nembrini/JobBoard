@@ -42,7 +42,7 @@ _STATUS_LABEL = {
 
 def ingest_command(
     dry_run: Annotated[
-        bool, typer.Option("--dry-run/--commit", help="Stampa senza scrivere sul database.")
+        bool, typer.Option("--dry-run/--commit", help="Stampa senza salvare gli annunci.")
     ] = True,
     source: Annotated[
         list[str] | None, typer.Option("--source", "-s", help="Limita a una o piu' fonti.")
@@ -89,7 +89,8 @@ def ingest_command(
         )
         if dry_run:
             console.print(
-                "[yellow]--dry-run: niente e' stato scritto.[/] "
+                "[yellow]--dry-run: nessun annuncio e' stato salvato.[/] "
+                "Le chiamate alle fonti a budget restano contate e compaiono in Cronologia. "
                 "Ripeti con [bold]--commit[/] per salvare."
             )
         else:

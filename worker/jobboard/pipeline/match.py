@@ -174,14 +174,13 @@ def run_matching(
     report.stage2_entered = len(finalisti)
 
     if use_llm and finalisti:
-        _run_stage2(
-            None if dry_run else session, report, finalisti, profilo, settings, provider, progress
-        )
+        _run_stage2(session, report, finalisti, profilo, settings, provider, progress)
 
     avanza(progress, 90, "salvataggio")
     if not dry_run:
         report.persisted = persist(session, report)
-        _record_usage(session, report, settings.model_scoring)
+    # Anche in una prova a vuoto: le chiamate sono partite lo stesso.
+    _record_usage(session, report, settings.model_scoring)
 
     avanza(progress, 100, "fatto")
     return report
@@ -245,7 +244,7 @@ def _budgeted_source_job_ids(session: Session, job_ids: Sequence[int]) -> set[in
 
 
 def _run_stage2(
-    session: Session | None,
+    session: Session,
     report: MatchReport,
     finalisti: Sequence[Ranked],
     profilo: MasterProfile,
@@ -253,7 +252,7 @@ def _run_stage2(
     provider: LLMProvider | None,
     progress: Progress | None,
 ) -> None:
-    """Valuta i finalisti. Senza ``session`` (dry-run) non salva niente per strada."""
+    """Valuta i finalisti. In dry-run per strada salva solo il consumo, non i punteggi."""
     provider = provider or get_provider(settings)
     modello = settings.model_scoring
     ultima = 0.0
@@ -276,6 +275,10 @@ def _run_stage2(
             # trentanove: si registra e si va avanti.
             log.warning("job %s non valutato: %s", candidato.job.id, exc)
             report.errors.append((candidato.job.id, f"{type(exc).__name__}: {exc}"))
+            if exc.usage:  # il modello ha risposto: la chiamata si paga lo stesso
+                report.llm_calls += 1
+                report.input_tokens += exc.usage.input_tokens
+                report.output_tokens += exc.usage.output_tokens
             continue
 
         valutazione = risultato.value
@@ -290,8 +293,9 @@ def _run_stage2(
                 model=risultato.usage.model,
             )
         )
-        if session is not None and len(report.scored) % SAVE_EVERY == 0:
-            _persist_scored(session, report)
+        if len(report.scored) % SAVE_EVERY == 0:
+            if not report.dry_run:
+                _persist_scored(session, report)
             _record_usage(session, report, modello)
             session.commit()
 
