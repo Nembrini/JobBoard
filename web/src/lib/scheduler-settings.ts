@@ -80,12 +80,6 @@ export const schedulerTasksSchema = z.strictObject({
 
 export type SchedulerTasksSettings = z.infer<typeof schedulerTasksSchema>;
 
-export const DEFAULT_SCHEDULER_TASKS_SETTINGS: SchedulerTasksSettings = {
-  worker: true,
-  trigger: true,
-  backup: true,
-};
-
 export async function getSchedulerTasksSettings(): Promise<SchedulerTasksSettings> {
   await guard();
 

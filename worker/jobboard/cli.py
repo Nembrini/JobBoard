@@ -528,18 +528,5 @@ def gen_web_schema() -> None:
     )
 
 
-@app.command()
-def run(
-    once: Annotated[bool, typer.Option("--once", help="Esegue una volta e termina.")] = False,
-) -> None:
-    """Pipeline completa: ingest, dedup, matching, notifiche. [Fase 8]"""
-    raise typer.Exit(_not_implemented("run", "Fase 8"))
-
-
-def _not_implemented(command: str, phase: str) -> int:
-    console.print(f"[yellow]'{command}' non e' ancora implementato — arriva con la {phase}.[/]")
-    return 1
-
-
 if __name__ == "__main__":
     app()

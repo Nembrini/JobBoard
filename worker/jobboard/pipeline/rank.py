@@ -20,7 +20,6 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
-from numpy.typing import NDArray
 from sqlalchemy.orm import Session
 
 from ..ai.embeddings import Embedder, Vector, cosine, from_bytes, spread, to_bytes
@@ -188,14 +187,3 @@ def rank(
     ]
     risultati.sort(key=lambda r: r.hybrid, reverse=True)
     return risultati
-
-
-def normalized_keyword_scores(ranked: Sequence[Ranked]) -> NDArray[np.float32]:
-    """I punteggi BM25 riscalati, per mostrarli in dashboard senza confondere.
-
-    Il valore grezzo di BM25 non ha un massimo e non significa niente da solo:
-    quello che si può mostrare è la posizione relativa dentro il lotto.
-    """
-    if not ranked:
-        return np.empty(0, dtype=np.float32)
-    return spread(np.array([r.keyword for r in ranked], dtype=np.float32))

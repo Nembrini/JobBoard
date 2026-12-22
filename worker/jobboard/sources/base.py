@@ -535,10 +535,6 @@ class SourceAdapter(ABC):
         if cadute and cadute == totale:
             raise SourceError(f"tutte le ricerche fallite ({totale}): {self.warnings[0]}")
 
-    def is_configured(self) -> bool:
-        """``True`` se ci sono tutte le chiavi necessarie."""
-        return not self.missing_settings()
-
     def missing_settings(self) -> list[str]:
         return [name.upper() for name in self.required_settings if not self._chiave(name)]
 
