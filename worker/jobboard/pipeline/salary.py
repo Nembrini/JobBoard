@@ -86,6 +86,18 @@ _PERIOD_SOURCES: tuple[tuple[SalaryPeriod, str], ...] = (
 
 _PERIOD_PATTERNS = tuple((periodo, re.compile(p, re.I)) for periodo, p in _PERIOD_SOURCES)
 
+#: La settimana conta solo attaccata a un importo di almeno tre cifre (o in "k"):
+#: "40 ore a settimana" e "2 giorni a settimana" non parlano di soldi. "Weekly
+#: pay" dice ogni quanto si è pagati, non quanto.
+_SETTIMANALE = re.compile(
+    r"(?:\d{3}[\d.,]*|\d[.,]\d{3}[\d.,]*|\d[\d.,]*\s*k)"
+    r"(?:\s*(?:[€$£₣]|EUR\b|euros?\b|USD\b|GBP\b|CHF\b))?(?:\s+(?:lordi|netti|gross|net)\b)?"
+    r"\s*(?:/\s*(?:week|wk|settimana)\b|(?:per|a) week\b|weekly\b(?!\s+pay)"
+    r"|(?:a|alla) settimana\b|settimanali\b)",
+    re.IGNORECASE,
+)
+_WEEKS_PER_YEAR = 52
+
 #: "x14 mensilità", "14 mensilità": in Italia una RAL mensile va moltiplicata per
 #: il numero di mensilità, che è 13 o 14 molto più spesso di 12.
 _MENSILITA = re.compile(r"\b(?:x\s*)?(1[2-6])\s*(?:ª\s*)?mensilit", re.I)
@@ -168,7 +180,15 @@ def parse(
         return NOT_STATED
 
     valuta = _currency(text) or (default_currency or "").upper() or None
-    periodo = _period(text) or period
+    periodo = _period(text)
+    if periodo is None and _SETTIMANALE.search(text):
+        # Il periodo settimanale non esiste nell'enum: la cifra va ad anno, come
+        # fa JSearch. Una "settimana" grande quanto una RAL è un'unità sbagliata.
+        if numeri[0] >= _MIN_PLAUSIBLE_YEARLY:
+            return NOT_STATED
+        numeri = [n * _WEEKS_PER_YEAR for n in numeri]
+        periodo = SalaryPeriod.YEARLY
+    periodo = periodo or period
     if periodo is None and mensilita and numeri[0] < _MIN_PLAUSIBLE_YEARLY:
         periodo = SalaryPeriod.MONTHLY
     periodo = periodo or _infer_period(numeri[0])

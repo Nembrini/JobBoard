@@ -477,6 +477,48 @@ def test_un_importo_impossibile_resta_non_dichiarato(testo: str) -> None:
     assert sal.parse(testo, default_currency="EUR") == sal.NOT_STATED
 
 
+@pytest.mark.parametrize(
+    ("testo", "minimo", "massimo"),
+    [
+        ("400 a week", 20800, None),
+        ("£400 - £500 per week", 20800, 26000),
+        ("€500/week", 26000, None),
+        ("$1,200 weekly", 62400, None),
+        ("500 € a settimana", 26000, None),
+        ("350 euro lordi alla settimana", 18200, None),
+        ("400 € settimanali", 20800, None),
+    ],
+)
+def test_la_paga_settimanale_va_ad_anno(testo: str, minimo: int, massimo: int | None) -> None:
+    """Il periodo settimanale non esiste: senza, 400 a settimana era una paga oraria."""
+    risultato = sal.parse(testo, default_currency="EUR")
+    assert (risultato.min, risultato.max) == (minimo, massimo)
+    assert risultato.period is SalaryPeriod.YEARLY
+
+
+@pytest.mark.parametrize(
+    ("testo", "minimo", "periodo"),
+    [
+        ("RAL 35k, 40 ore a settimana", 35000, SalaryPeriod.YEARLY),
+        ("1.800 € al mese, 2 giorni a settimana da remoto", 1800, SalaryPeriod.MONTHLY),
+        ("15 €/ora, 37,5 settimanali", 15, SalaryPeriod.HOURLY),
+        ("€45,000, 40 hours per week", 45000, SalaryPeriod.YEARLY),
+        ("$50 an hour, 40h/week", 50, SalaryPeriod.HOURLY),
+        ("£30,000, weekly pay", 30000, SalaryPeriod.YEARLY),
+        ("RAL 35k, reperibilità 150 € a settimana", 35000, SalaryPeriod.YEARLY),
+    ],
+)
+def test_orario_e_giorni_a_settimana_non_sono_una_paga(
+    testo: str, minimo: int, periodo: SalaryPeriod
+) -> None:
+    risultato = sal.parse(testo, default_currency="EUR")
+    assert (risultato.min, risultato.period) == (minimo, periodo)
+
+
+def test_una_ral_scambiata_per_settimanale_resta_non_dichiarata() -> None:
+    assert sal.parse("€30.000 a week") == sal.NOT_STATED
+
+
 def test_il_periodo_dichiarato_dalla_fonte_arriva_al_testo() -> None:
     """ "350 - 450" da solo sembra una paga oraria: la fonte dice che è al giorno."""
     risultato = _normalized(salary_text="£350 - £450", salary_period=SalaryPeriod.DAILY).salary
