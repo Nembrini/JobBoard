@@ -1,6 +1,6 @@
 import "server-only";
 
-import { and, count, eq, ne } from "drizzle-orm";
+import { and, count, eq, ne, or } from "drizzle-orm";
 
 import { getDb } from "@/db";
 import {
@@ -11,6 +11,7 @@ import {
   type ApplicationStatus,
   type ApplicationTier,
 } from "@/db/schema";
+import { getApplicantInfo } from "@/lib/applicant-info-store";
 import { requireApiSession } from "@/lib/dal";
 import { getProfile } from "@/lib/profile";
 
@@ -42,6 +43,7 @@ type CvPayload = {
   summary?: unknown;
   experience?: unknown;
   skills?: { hard?: unknown; soft?: unknown };
+  additional_info?: unknown;
 };
 
 export type BulletRiscritto = {
@@ -59,6 +61,20 @@ export type EsperienzaRiscritta = {
   bullets: BulletRiscritto[];
 };
 
+export type CompetenzaScritta = {
+  /** Come compare nel PDF. */
+  testo: string;
+  /** La voce del profilo che la giustifica, solo se scritta diversamente. */
+  fonte: string | null;
+};
+
+export type InformazioneAggiuntiva = {
+  testo: string;
+  sourceId: string;
+  /** La voce del pool da cui dichiara di venire, `null` se non c'è più. */
+  fonte: string | null;
+};
+
 export type CvGenerato = {
   status: ApplicationStatus;
   storagePath: string | null;
@@ -70,7 +86,10 @@ export type CvGenerato = {
   /** Il summary del profilo master, per confronto. Può non esserci. */
   summaryOriginale: string | null;
   esperienze: EsperienzaRiscritta[];
-  skills: { hard: string[]; soft: string[] };
+  skills: { hard: CompetenzaScritta[]; soft: CompetenzaScritta[] };
+  informazioni: InformazioneAggiuntiva[];
+  /** Il pool non supera la validazione: una fonte assente non vuol dire cancellata. */
+  poolIllegibile: boolean;
   aggiornatoIl: Date;
 };
 
@@ -94,7 +113,7 @@ export async function getGeneratedCv(matchId: number): Promise<CvGenerato | null
   if (!riga?.cvPayload) return null;
 
   const payload = riga.cvPayload as CvPayload;
-  const profilo = await getProfile();
+  const [profilo, pool] = await Promise.all([getProfile(), getApplicantInfo()]);
   const master = profilo?.masterProfile ?? null;
 
   // Indici per il diff. Un id che non c'è più significa che il profilo è stato
@@ -125,6 +144,11 @@ export async function getGeneratedCv(matchId: number): Promise<CvGenerato | null
       hard: skill(payload.skills?.hard),
       soft: skill(payload.skills?.soft),
     },
+    informazioni: informazioni(
+      payload.additional_info,
+      new Map(pool.bank.items.map((voce) => [voce.id, `${voce.label}: ${voce.text}`])),
+    ),
+    poolIllegibile: pool.invalido !== null,
     aggiornatoIl: riga.updatedAt,
   };
 }
@@ -134,18 +158,19 @@ export async function getGeneratedCv(matchId: number): Promise<CvGenerato | null
  *
  * Solo da `cv_ready`. Approvare una candidatura già inviata non vuol dire
  * niente, e riportarla indietro nel ciclo di vita nasconderebbe il fatto che è
- * partita davvero.
+ * partita davvero. La condizione sta nella query: fra una lettura e la
+ * scrittura il worker può aver cambiato lo stato. `false` se non ha aggiornato.
  */
-export async function approveApplication(matchId: number): Promise<ApplicationStatus | null> {
+export async function approveApplication(matchId: number): Promise<boolean> {
   await guard();
 
   const aggiornate = await getDb()
     .update(application)
     .set({ status: "approved", updatedAt: new Date() })
-    .where(eq(application.matchId, matchId))
-    .returning({ status: application.status, id: application.id });
+    .where(and(eq(application.matchId, matchId), eq(application.status, "cv_ready")))
+    .returning({ id: application.id });
 
-  return aggiornate[0]?.status ?? null;
+  return aggiornate.length > 0;
 }
 
 /** Lo stato attuale, per decidere se l'approvazione è ancora possibile. */
@@ -167,6 +192,10 @@ export type StatoInvio = {
   /** `true` quando questa sarebbe la prima candidatura verso questa azienda:
    *  la UI mostra il dialogo di conferma solo in questo caso. */
   primaVoltaPerQuestaAzienda: boolean;
+  /** L'ultima preparazione era in `DRY_RUN`: nessun browser è stato aperto. */
+  provaAVuoto: boolean;
+  /** Da aprire a mano quando non c'è un form (Tier C). */
+  linkAnnuncio: string;
 };
 
 /**
@@ -184,6 +213,9 @@ export async function getStatoInvio(matchId: number): Promise<StatoInvio | null>
       tier: application.tier,
       applicationId: application.id,
       companyNormalized: job.companyNormalized,
+      wasDryRun: application.wasDryRun,
+      applyUrl: job.applyUrl,
+      url: job.url,
     })
     .from(application)
     .innerJoin(match, eq(match.id, application.matchId))
@@ -211,6 +243,8 @@ export async function getStatoInvio(matchId: number): Promise<StatoInvio | null>
     status: riga.status,
     tier: riga.tier,
     primaVoltaPerQuestaAzienda: (precedenti[0]?.n ?? 0) === 0,
+    provaAVuoto: riga.wasDryRun,
+    linkAnnuncio: riga.applyUrl ?? riga.url,
   };
 }
 
@@ -223,7 +257,9 @@ export async function getStatoInvio(matchId: number): Promise<StatoInvio | null>
  *
  * Solo da `needs_human`: da `draft` o `approved` vorrebbe dire dichiarare
  * spedito qualcosa che il worker non ha nemmeno preparato, da uno stato
- * terminale riscriverebbe una storia già chiusa.
+ * terminale riscriverebbe una storia già chiusa. E non dopo una prova a vuoto,
+ * dove nessun form è stato aperto; il Tier C fa eccezione perché lì ci si
+ * candida comunque a mano. Le condizioni stanno nella query di aggiornamento.
  */
 export async function markApplicationSubmitted(
   matchId: number,
@@ -231,21 +267,20 @@ export async function markApplicationSubmitted(
   await guard();
 
   return getDb().transaction(async (tx) => {
-    const righe = await tx
-      .select({ id: application.id, status: application.status, jobId: match.jobId })
-      .from(application)
-      .innerJoin(match, eq(match.id, application.matchId))
-      .where(eq(application.matchId, matchId))
-      .limit(1);
-
-    const riga = righe[0];
-    if (!riga || riga.status !== "needs_human") return null;
-
     const adesso = new Date();
-    await tx
+    const [riga] = await tx
       .update(application)
       .set({ status: "submitted", submittedAt: adesso, updatedAt: adesso })
-      .where(eq(application.id, riga.id));
+      .where(
+        and(
+          eq(application.matchId, matchId),
+          eq(application.status, "needs_human"),
+          or(eq(application.wasDryRun, false), eq(application.tier, "c_manual")),
+        ),
+      )
+      .returning({ id: application.id });
+    if (!riga) return null;
+
     await tx.insert(applicationEvent).values({
       applicationId: riga.id,
       eventType: "submitted",
@@ -265,20 +300,31 @@ function stringhe(valore: unknown): string[] {
 /**
  * Le competenze si stampano come `text`, non come `source`.
  *
- * `source` è la voce del profilo che le giustifica e serve al validatore del
- * worker; mostrarla qui vorrebbe dire far leggere due volte la stessa cosa.
+ * `source` è la voce del profilo che le giustifica e nel PDF non compare. Si
+ * mostra solo quando differisce: ripeterla identica farebbe leggere due volte
+ * la stessa cosa, mentre "Teamwork" da "Lavoro in team" va visto.
  */
-function skill(valore: unknown): string[] {
+function skill(valore: unknown): CompetenzaScritta[] {
   if (!Array.isArray(valore)) return [];
-  return valore
-    .map((voce) =>
-      typeof voce === "object" && voce !== null && typeof (voce as { text?: unknown }).text === "string"
-        ? ((voce as { text: string }).text)
-        : typeof voce === "string"
-          ? voce
-          : null,
-    )
-    .filter((v): v is string => v !== null);
+  return valore.flatMap((voce) => {
+    const { text, source } = (typeof voce === "string" ? { text: voce } : (voce ?? {})) as {
+      text?: unknown;
+      source?: unknown;
+    };
+    if (typeof text !== "string") return [];
+    return [{ testo: text, fonte: typeof source === "string" && source !== text ? source : null }];
+  });
+}
+
+function informazioni(valore: unknown, pool: Map<string, string>): InformazioneAggiuntiva[] {
+  if (!Array.isArray(valore)) return [];
+  return valore.flatMap((voce) => {
+    const { text, source_id: sourceId } = (voce ?? {}) as { text?: unknown; source_id?: unknown };
+    if (typeof text !== "string") return [];
+    // Il PDF stampa la frase anche senza un id leggibile: si mostra comunque.
+    const id = typeof sourceId === "string" ? sourceId : "";
+    return [{ testo: text, sourceId: id, fonte: pool.get(id) ?? null }];
+  });
 }
 
 function esperienze(

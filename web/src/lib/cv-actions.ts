@@ -2,6 +2,7 @@
 
 import { revalidatePath } from "next/cache";
 
+import { STATI_RIGENERABILI } from "@/components/cv/stati";
 import {
   approveApplication,
   getApplicationStatus,
@@ -19,6 +20,11 @@ import { enqueueTask } from "@/lib/tasks";
  * login non la protegge.
  */
 
+/** L'argomento arriva dalla rete: il tipo TypeScript non garantisce niente. */
+function idValido(matchId: number): boolean {
+  return Number.isInteger(matchId) && matchId > 0;
+}
+
 export type EsitoCv =
   | { ok: true; taskId: number; giaInCoda: boolean }
   | { ok: false; errore: string };
@@ -33,11 +39,18 @@ export type EsitoCv =
  */
 export async function generaCv(matchId: number): Promise<EsitoCv> {
   if (!(await requireApiSession())) return { ok: false, errore: "non autorizzato" };
-  if (!Number.isInteger(matchId) || matchId <= 0) {
-    return { ok: false, errore: "annuncio non valido" };
-  }
+  if (!idValido(matchId)) return { ok: false, errore: "annuncio non valido" };
 
   try {
+    // Il worker rifiuta comunque: qui si evita di accodare un lavoro che fallirà.
+    const stato = await getApplicationStatus(matchId);
+    if (stato !== null && !STATI_RIGENERABILI.includes(stato)) {
+      return {
+        ok: false,
+        errore: `la candidatura è in stato "${stato}": il CV inviato non si rigenera`,
+      };
+    }
+
     const { id, giaInCoda } = await enqueueTask("generate_cv", { match_id: matchId });
     revalidatePath(`/annuncio/${matchId}`);
     return { ok: true, taskId: id, giaInCoda };
@@ -62,16 +75,21 @@ export type EsitoApprovazione = { ok: true } | { ok: false; errore: string };
 export async function approvaCandidatura(matchId: number): Promise<EsitoApprovazione> {
   if (!(await requireApiSession())) return { ok: false, errore: "non autorizzato" };
 
+  if (!idValido(matchId)) return { ok: false, errore: "annuncio non valido" };
+
   try {
-    const stato = await getApplicationStatus(matchId);
-    if (stato === null) return { ok: false, errore: "non c'è ancora un CV da approvare" };
-    if (stato !== "cv_ready") {
+    if (!(await approveApplication(matchId))) {
       // Rifiutare invece di riscrivere: se la candidatura è già stata inviata o
       // rifiutata, riportarla ad "approvata" nasconderebbe cos'è successo.
-      return { ok: false, errore: `la candidatura è in stato "${stato}": non si approva da qui` };
+      const stato = await getApplicationStatus(matchId);
+      return {
+        ok: false,
+        errore:
+          stato === null
+            ? "non c'è ancora un CV da approvare"
+            : `la candidatura è in stato "${stato}": non si approva da qui`,
+      };
     }
-
-    await approveApplication(matchId);
   } catch (errore) {
     return { ok: false, errore: errore instanceof Error ? errore.message : "approvazione fallita" };
   }
@@ -101,16 +119,14 @@ export async function inviaCandidatura(
   confermaNuovaAzienda = false,
 ): Promise<EsitoInvio> {
   if (!(await requireApiSession())) return { ok: false, errore: "non autorizzato" };
-  if (!Number.isInteger(matchId) || matchId <= 0) {
-    return { ok: false, errore: "annuncio non valido" };
-  }
+  if (!idValido(matchId)) return { ok: false, errore: "annuncio non valido" };
 
   const stato = await getStatoInvio(matchId);
   if (stato === null) return { ok: false, errore: "non c'è ancora un CV approvato da inviare" };
   if (stato.status !== "approved" && stato.status !== "needs_human") {
     return { ok: false, errore: `la candidatura è in stato "${stato.status}": non si prepara da qui` };
   }
-  if (stato.primaVoltaPerQuestaAzienda && !confermaNuovaAzienda) {
+  if (stato.primaVoltaPerQuestaAzienda && confermaNuovaAzienda !== true) {
     return {
       ok: false,
       errore: "prima candidatura verso questa azienda: conferma per procedere",
@@ -121,7 +137,7 @@ export async function inviaCandidatura(
   try {
     const { id, giaInCoda } = await enqueueTask("apply", {
       match_id: matchId,
-      confirmed_new_company: stato.primaVoltaPerQuestaAzienda && confermaNuovaAzienda,
+      confirmed_new_company: stato.primaVoltaPerQuestaAzienda && confermaNuovaAzienda === true,
     });
     revalidatePath(`/annuncio/${matchId}`);
     return { ok: true, taskId: id, giaInCoda };
@@ -142,6 +158,7 @@ export type EsitoConferma = { ok: true } | { ok: false; errore: string };
  */
 export async function segnaCandidaturaInviata(matchId: number): Promise<EsitoConferma> {
   if (!(await requireApiSession())) return { ok: false, errore: "non autorizzato" };
+  if (!idValido(matchId)) return { ok: false, errore: "annuncio non valido" };
 
   try {
     const esito = await markApplicationSubmitted(matchId);
