@@ -7,16 +7,23 @@ il consumer lo raccoglie.
 
 from __future__ import annotations
 
+import datetime as dt
+import json
+import logging
+import os
 import platform
 import subprocess
 import sys
-from typing import Annotated
+import threading
+from typing import Annotated, Any
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
+from typer.core import TyperGroup
 
-from . import __version__
+from . import __version__, logs
 from .commands import (
     apply_app,
     backup_app,
@@ -56,8 +63,58 @@ def _force_utf8_output() -> None:
 
 _force_utf8_output()
 
+# A INFO httpx stampa l'URL di ogni richiesta, e Adzuna e Jooble la chiave la vogliono
+# proprio li': finiva in chiaro nel terminale di `jb work`. httpcore fa lo stesso a DEBUG.
+for _rumoroso in ("httpx", "httpcore"):
+    logging.getLogger(_rumoroso).setLevel(logging.WARNING)
+
+# Nome fisso: con `python -m jobboard.cli` il modulo si chiama `__main__`, e i suoi errori
+# resterebbero fuori dal log su file.
+log = logging.getLogger("jobboard.cli")
+
+#: Poco meno delle due ore che ``setup-scheduler.cmd`` concede alle attivita'. Allo
+#: scadere Task Scheduler ferma ``wscript``, che e' il processo che ha lanciato lui, e
+#: non e' detto che fermi anche questo: il worker si chiude da solo, e lo scrive nel log.
+_DURATA_MASSIMA_SECONDI = 115 * 60
+
+
+def _scaduto() -> None:
+    log.error("fermato dopo %d minuti: limite di durata", _DURATA_MASSIMA_SECONDI // 60)
+    # os._exit e non sys.exit: da un thread secondario sys.exit chiuderebbe solo il thread.
+    os._exit(1)
+
+
+class GruppoConLog(TyperGroup):
+    """Il gruppo radice: se il comando viene da Task Scheduler, lo registra su file.
+
+    Sta qui e non nei singoli comandi perche' deve vedere anche l'eccezione che nessuno
+    ha gestito — un database irraggiungibile alle 03:00 — che altrimenti finirebbe su
+    una console nascosta.
+    """
+
+    def invoke(self, ctx: Any) -> Any:
+        attivita = logs.attivita_in_corso(sys.argv)
+        if attivita is None:
+            return super().invoke(ctx)
+
+        logs.attiva(attivita)
+        limite = threading.Timer(_DURATA_MASSIMA_SECONDI, _scaduto)
+        limite.daemon = True
+        limite.start()
+        try:
+            return super().invoke(ctx)
+        except (typer.Exit, typer.Abort):
+            raise
+        except Exception:
+            log.exception("comando interrotto")
+            raise
+        finally:
+            limite.cancel()
+
+
 app = typer.Typer(
     name="jobboard",
+    cls=GruppoConLog,
     help="Worker locale: ingest annunci, matching, generazione CV, candidature.",
     no_args_is_help=True,
     add_completion=False,
@@ -160,6 +217,7 @@ def doctor(
     _check_embedding()
     _check_playwright()
     _check_scheduler()
+    _check_log()
 
 
 def _stato_segreto(valore: str) -> tuple[str, str]:
@@ -320,21 +378,22 @@ _ATTIVITA_SCHEDULATE = (
 #: di Windows. Il testo di ``schtasks`` invece e' localizzato — su
 #: un'installazione italiana stampa "Disabilitata", non "Disabled" — quindi non e'
 #: quello da cui leggere uno stato in un programma.
-_STATI_TASK_SCHEDULER = {
-    "0": "Unknown",
-    "1": "Disabled",
-    "2": "Queued",
-    "3": "Ready",
-    "4": "Running",
-}
+_DISABILITATA = 1
+_IN_ESECUZIONE = 4
+
+#: Esiti che non sono guasti: riuscita, in esecuzione, mai partita, in coda.
+_ESITI_NORMALI = {0, 0x41301, 0x41303, 0x41325}
+
+#: Il limite che ``setup-scheduler.cmd`` scrive, nella forma in cui Windows lo rilegge.
+_LIMITE_DURATA = "PT2H"
 
 
-def _stato_attivita_pianificata(nome: str) -> str | None:
-    """Lo stato di un'attivita' di Task Scheduler, o ``None`` se non si riesce a saperlo.
+def _attivita_pianificata(nome: str) -> dict[str, Any] | None:
+    """Stato, impostazioni e ultimo esito di un'attivita' di Task Scheduler.
 
-    ``None`` copre sia PowerShell irraggiungibile sia un timeout: in entrambi i
-    casi non c'e' niente da dire con sicurezza, e ``doctor`` deve poterlo
-    segnalare come "non verificato" invece di spacciarlo per "assente".
+    Vuoto se l'attivita' non esiste. ``None`` copre sia PowerShell irraggiungibile sia
+    un timeout: in entrambi i casi non c'e' niente da dire con sicurezza, e ``doctor``
+    deve poterlo segnalare come "non verificato" invece di spacciarlo per "assente".
     """
     try:
         risultato = subprocess.run(
@@ -343,21 +402,24 @@ def _stato_attivita_pianificata(nome: str) -> str | None:
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
-                f"(Get-ScheduledTask -TaskName '{nome}' "
-                "-ErrorAction SilentlyContinue).State.value__",
+                f"$t = Get-ScheduledTask -TaskName '{nome}' -ErrorAction SilentlyContinue; "
+                "if ($t) { @{ stato = $t.State.value__; "
+                "vietata = $t.Settings.DisallowStartIfOnBatteries; "
+                "ferma = $t.Settings.StopIfGoingOnBatteries; "
+                "limite = $t.Settings.ExecutionTimeLimit; "
+                "esito = ($t | Get-ScheduledTaskInfo).LastTaskResult } "
+                "| ConvertTo-Json -Compress }",
             ],
             capture_output=True,
             text=True,
             timeout=10,
             check=False,
         )
-    except (OSError, subprocess.TimeoutExpired):
+        valore = risultato.stdout.strip()
+        attivita: dict[str, Any] = json.loads(valore) if valore else {}
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
         return None
-
-    valore = risultato.stdout.strip()
-    if not valore:
-        return "Missing"
-    return _STATI_TASK_SCHEDULER.get(valore, "Unknown")
+    return attivita
 
 
 def _check_scheduler() -> None:
@@ -378,18 +440,18 @@ def _check_scheduler() -> None:
         return
 
     for nome, ruolo in _ATTIVITA_SCHEDULATE:
-        stato = _stato_attivita_pianificata(nome)
-        if stato is None:
+        attivita = _attivita_pianificata(nome)
+        if attivita is None:
             console.print(
                 f"[yellow]Impossibile verificare l'attivita' di Task Scheduler[/] {nome!r} "
                 "— controllala a mano in Utilita' di pianificazione."
             )
-        elif stato == "Missing":
+        elif not attivita:
             console.print(
                 f"[red]Attivita' di Task Scheduler assente[/] — {nome!r} ({ruolo}). "
                 "Esegui: [bold].\\setup-scheduler[/]"
             )
-        elif stato == "Disabled":
+        elif attivita["stato"] == _DISABILITATA:
             console.print(
                 f"[red]Attivita' di Task Scheduler disabilitata[/] — {nome!r} ({ruolo}). "
                 "Riabilitala in Utilita' di pianificazione, o con: "
@@ -397,6 +459,57 @@ def _check_scheduler() -> None:
             )
         else:
             console.print(f"[green]Attivita' di Task Scheduler attiva[/] — {nome!r} ({ruolo})")
+
+        if attivita:
+            _check_impostazioni_attivita(nome, attivita)
+
+
+def _check_impostazioni_attivita(nome: str, attivita: dict[str, Any]) -> None:
+    """Un'attivita' "attiva" puo' comunque non partire, o fallire ogni volta.
+
+    ``schtasks /create`` vieta di suo l'avvio a batteria e concede 72 ore: su un
+    portatile staccato dalla corrente non partiva niente, e ``doctor`` la dava attiva.
+    """
+    difetti = []
+    if attivita["vietata"]:
+        difetti.append("non parte a batteria")
+    if attivita["ferma"]:
+        difetti.append("si ferma se stacchi il cavo")
+    if attivita["limite"] != _LIMITE_DURATA:
+        difetti.append(f"limite di durata {attivita['limite'] or 'assente'} invece di 2 ore")
+    if difetti:
+        console.print(
+            f"  [red]Impostazioni da correggere[/] — {'; '.join(difetti)}. "
+            "Esegui: [bold].\\setup-scheduler[/]"
+        )
+
+    # In esecuzione, l'"ultimo esito" puo' essere il rifiuto del tick arrivato mentre il
+    # precedente lavora ancora: non e' un guasto.
+    esito = attivita["esito"]
+    if attivita["stato"] != _IN_ESECUZIONE and esito not in _ESITI_NORMALI:
+        console.print(f"  [red]Ultima esecuzione fallita[/] — codice {esito} (0x{esito:X})")
+
+
+def _check_log() -> None:
+    """Riporta i guasti delle ultime 24 ore scritti dalle attivita' pianificate.
+
+    L'ultimo esito di Task Scheduler non basta: quello del worker dura un minuto, e un
+    task fallito e' comunque un'esecuzione riuscita del comando.
+    """
+    cartella = get_settings().data_dir / "logs"
+    try:
+        errori = logs.errori_recenti(adesso=dt.datetime.now())
+    except OSError as exc:
+        console.print(f"[yellow]Impossibile leggere i log[/] — {escape(str(exc))}")
+        return
+    if not errori:
+        console.print(f"[green]Nessun errore nei log delle ultime 24 ore[/] — {cartella}")
+        return
+    quando, file, testo = errori[-1]
+    console.print(
+        f"[red]Errori nei log delle ultime 24 ore: {len(errori)}[/] — l'ultimo il "
+        f"{quando:%d/%m alle %H:%M}: {escape(testo)}. Per esteso in {cartella / file}"
+    )
 
 
 @app.command(name="gen-web-schema")

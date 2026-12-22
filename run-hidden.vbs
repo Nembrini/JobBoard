@@ -21,11 +21,20 @@
 ' terminare questo script: senza, Task Scheduler segnerebbe l'attività
 ' "completata" subito, mentre jobboard.exe lavora ancora, e una seconda
 ' esecuzione dello stesso tick (o "Esegui" a mano) potrebbe sovrapporsi.
-Dim comando, i
+'
+' Il codice di uscita del comando diventa quello di questo script: senza, Task
+' Scheduler segnava 0 qualunque cosa fosse successa. Un codice diverso da 0 non
+' disabilita l'attività né la fa ritentare: resta scritto come "ultimo esito", e
+' "jobboard doctor" lo legge. Se il comando non parte nemmeno (eseguibile
+' assente) l'errore va raccolto a mano, perché "wscript //B" lo tace ed esce 0.
+Dim comando, i, esito
 
 comando = Chr(34) & WScript.Arguments(0) & Chr(34)
 For i = 1 To WScript.Arguments.Count - 1
     comando = comando & " " & WScript.Arguments(i)
 Next
 
-CreateObject("WScript.Shell").Run comando, 0, True
+On Error Resume Next
+esito = CreateObject("WScript.Shell").Run(comando, 0, True)
+If Err.Number <> 0 Then esito = Err.Number
+WScript.Quit esito
