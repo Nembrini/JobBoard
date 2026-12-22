@@ -983,3 +983,39 @@ def test_i_salvataggi_intermedi_non_tolgono_annunci_al_digest(
     assert report.new_job_ids == set(range(1, 13))
     assert report.match_ids.keys() == report.new_job_ids
     assert len(db._match()) == 12
+
+
+# --- il tetto dello stadio 2 --------------------------------------------------
+
+
+def test_la_riserva_non_supera_il_tetto() -> None:
+    """``jb match --top 5`` con la riserva a 10 faceva 10 chiamate."""
+    finalisti = select_finalists(_ranked(*range(12)), 5, 10, set(range(12)))
+    assert len(finalisti) == 5
+
+
+@pytest.mark.parametrize(("annunci", "fuori"), [(130, 30), (40, 0)])
+def test_il_report_dice_quanti_annunci_il_tetto_ha_lasciato_fuori(
+    monkeypatch: pytest.MonkeyPatch, annunci: int, fuori: int
+) -> None:
+    """«Rivaluta tutto» si fermava a 100 e l'esito sembrava completo."""
+    classifica = _ranked(*range(annunci))
+    jobs = [r.job for r in classifica]
+    for job in jobs:
+        job.posted_at = None  # la data dei dati finti li farebbe scartare per età
+    monkeypatch.setattr(match_mod, "_load_reviewed_profile", lambda *_: (make_profile(), None))
+    monkeypatch.setattr(match_mod, "load_criteria", lambda *_, **__: MatchCriteria())
+    monkeypatch.setattr(match_mod.filters, "candidates", lambda *_, **__: jobs)
+    monkeypatch.setattr(match_mod, "ensure_embeddings", lambda *_: 0)
+    monkeypatch.setattr(match_mod, "rank", lambda *_: classifica)
+    monkeypatch.setattr(match_mod, "_budgeted_source_job_ids", lambda *_: set())
+
+    report = match_mod.run_matching(
+        None,  # type: ignore[arg-type]
+        rescore=True,
+        use_llm=False,
+        settings=Settings(),
+        embedder=object(),  # type: ignore[arg-type]
+    )
+    assert len(report.ranked) == annunci
+    assert report.over_cap == fuori

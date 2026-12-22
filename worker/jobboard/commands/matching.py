@@ -76,6 +76,16 @@ def match_command(
             raise typer.Exit(1) from exc
 
         _render_funnel(report)
+        if use_llm and report.over_cap:
+            seguito = (
+                "non rivalutati, tengono il punteggio di prima se ne avevano uno. Ripetere "
+                "--rescore ripartirebbe dagli stessi: per includerli alza --top."
+                if rescore
+                else "non valutati, restano per il prossimo giro."
+            )
+            console.print(
+                f"[yellow]{report.over_cap} annunci oltre il tetto di chiamate LLM: {seguito}[/]"
+            )
         if report.criteria.inactive:
             _render_inactive(report)
         _render_rejections(report)
