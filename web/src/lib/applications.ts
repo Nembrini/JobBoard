@@ -1,6 +1,6 @@
 import "server-only";
 
-import { and, count, eq, ne, or, sql } from "drizzle-orm";
+import { and, count, eq, exists, isNotNull, or, sql } from "drizzle-orm";
 
 import { getDb } from "@/db";
 import {
@@ -202,8 +202,8 @@ export async function getApplicationStatus(matchId: number): Promise<Application
 export type StatoInvio = {
   status: ApplicationStatus;
   tier: ApplicationTier;
-  /** `true` quando questa sarebbe la prima candidatura verso questa azienda:
-   *  la UI mostra il dialogo di conferma solo in questo caso. */
+  /** `true` finché verso questa azienda non è partita una candidatura né è stato
+   *  aperto un form: la UI mostra il dialogo di conferma solo in questo caso. */
   primaVoltaPerQuestaAzienda: boolean;
   /** L'ultima preparazione era in `DRY_RUN`: nessun browser è stato aperto. */
   provaAVuoto: boolean;
@@ -224,7 +224,6 @@ export async function getStatoInvio(matchId: number): Promise<StatoInvio | null>
     .select({
       status: application.status,
       tier: application.tier,
-      applicationId: application.id,
       companyNormalized: job.companyNormalized,
       wasDryRun: application.wasDryRun,
       applyUrl: job.applyUrl,
@@ -239,6 +238,21 @@ export async function getStatoInvio(matchId: number): Promise<StatoInvio | null>
   const riga = righe[0];
   if (!riga) return null;
 
+  // La stessa regola del worker (`apply_to_job`): un CV generato e mai spedito
+  // non è un contatto con l'azienda, e nemmeno una prova a vuoto o un Tier C,
+  // che scrivono `prepared` senza aprire nessun form. Questa candidatura conta
+  // come le altre: per riaprire il suo form non serve una seconda conferma.
+  const formAperto = getDb()
+    .select({ id: applicationEvent.id })
+    .from(applicationEvent)
+    .where(
+      and(
+        eq(applicationEvent.applicationId, application.id),
+        eq(applicationEvent.eventType, "prepared"),
+        sql`${applicationEvent.payload} ->> 'dry_run' = 'false'`,
+        sql`${applicationEvent.payload} ->> 'tier' <> 'c_manual'`,
+      ),
+    );
   const precedenti = await getDb()
     .select({ n: count() })
     .from(application)
@@ -247,8 +261,7 @@ export async function getStatoInvio(matchId: number): Promise<StatoInvio | null>
     .where(
       and(
         eq(job.companyNormalized, riga.companyNormalized),
-        ne(application.id, riga.applicationId),
-        ne(application.status, "draft"),
+        or(isNotNull(application.submittedAt), exists(formAperto)),
       ),
     );
 
