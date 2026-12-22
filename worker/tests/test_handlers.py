@@ -590,11 +590,13 @@ class _Officina:
         self.caricati: list[str] = []
         self.durante: Callable[[], None] = lambda: None
         self.errore: Exception | None = None
+        self.usi = [LLMUsage("finto", 10, 5)]
 
     def generate(self, *args: Any, **kwargs: Any) -> Any:
         self.generati += 1
         self.tecnologie = kwargs.get("tecnologie_annuncio")
         self.durante()
+        kwargs["usi"].extend(self.usi)
         if self.errore:
             raise self.errore
         return SimpleNamespace(
@@ -604,7 +606,6 @@ class _Officina:
             fit=SimpleNamespace(compressioni=0, densita=SimpleNamespace(punto=10)),
             pagine=1,
             tentativi=1,
-            usi=[LLMUsage("finto", 10, 5)],
             llm_calls=1,
             input_tokens=10,
             output_tokens=5,
@@ -700,18 +701,28 @@ def _consumo(banca: _Banca) -> list[tuple[int | None, int, int, int]]:
     return [(r.reference_id, r.calls, r.input_tokens, r.output_tokens) for r in righe]
 
 
-def _bocciato() -> GenerationError:
-    return GenerationError("inventato", [LLMUsage("finto", 10, 5), LLMUsage("finto", 20, 5)])
+_DUE_CHIAMATE = [LLMUsage("finto", 10, 5), LLMUsage("finto", 20, 5)]
 
 
 def test_un_cv_bocciato_dal_validatore_registra_il_consumo(
     banca: _Banca, officina: _Officina
 ) -> None:
     banca.candidatura(1, status=_STATO.DRAFT, submitted_at=None)
-    officina.errore = _bocciato()
+    officina.errore, officina.usi = GenerationError("inventato"), _DUE_CHIAMATE
     with pytest.raises(TaskError, match="inventato") as errore:
         _rigenera()
     assert errore.value.definitivo
+    assert _consumo(banca) == [(11, 2, 30, 10)]
+
+
+def test_un_modello_che_cade_a_meta_del_cv_registra_il_consumo(
+    banca: _Banca, officina: _Officina
+) -> None:
+    """Non e' un ``GenerationError``: i tentativi gia' pagati si perdevano."""
+    banca.candidatura(1, status=_STATO.DRAFT, submitted_at=None)
+    officina.errore, officina.usi = LLMError("quota esaurita"), _DUE_CHIAMATE
+    with pytest.raises(LLMError):
+        _rigenera()
     assert _consumo(banca) == [(11, 2, 30, 10)]
 
 
@@ -780,7 +791,7 @@ def test_jb_cv_generate_bocciato_registra_il_consumo(
     banca: _Banca, officina: _Officina, comando: Callable[..., None]
 ) -> None:
     banca.candidatura(1, status=_STATO.DRAFT, submitted_at=None)
-    officina.errore = _bocciato()
+    officina.errore, officina.usi = GenerationError("inventato"), _DUE_CHIAMATE
     with pytest.raises(typer.Exit):
         comando(upload_pdf=False)
     assert _consumo(banca) == [(11, 2, 30, 10)]

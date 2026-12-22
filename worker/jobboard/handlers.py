@@ -37,6 +37,7 @@ from .store.llm_usage import record_cv_usage
 from .store.objects import download, upload
 
 if TYPE_CHECKING:
+    from .ai.client import LLMUsage
     from .config import Settings
     from .cv.generate import GeneratedCV
     from .pipeline.ingest import IngestReport
@@ -443,6 +444,7 @@ def generate_cv(ctx: Contesto) -> dict[str, Any]:
     # configurata con expire_on_commit=False proprio per questo.
     percorso_locale = settings.data_dir / "cv" / f"match-{match_id}.pdf"
 
+    usi: list[LLMUsage] = []
     try:
         risultato = generate(
             get_provider(settings),
@@ -454,20 +456,20 @@ def generate_cv(ctx: Contesto) -> dict[str, Any]:
             tecnologie_annuncio=tecnologie,
             settings=settings,
             avanza=ctx.avanza,
+            usi=usi,
         )
     except GenerationError as exc:
         # Definitivo: il tentativo successivo ripartirebbe dallo stesso profilo e
         # dallo stesso annuncio. Se il modello ha inventato tre volte di fila
         # sapendo cosa aveva sbagliato, a cambiare deve essere il profilo o il
         # prompt, non il numero di tentativi.
-        with session_scope() as session:
-            record_cv_usage(session, match_id=match_id, model=settings.model_cv, usi=exc.usi)
         raise TaskError(str(exc), definitivo=True) from exc
+    finally:
+        # Comunque sia finita, e prima di caricare: le chiamate sono gia' state fatte.
+        with session_scope() as session:
+            record_cv_usage(session, match_id=match_id, model=settings.model_cv, usi=usi)
 
-    # Il consumo si registra prima di caricare: le chiamate sono gia' state fatte,
-    # anche se da qui in poi il documento non arriva da nessuna parte.
     with session_scope() as session:
-        record_cv_usage(session, match_id=match_id, model=settings.model_cv, usi=risultato.usi)
         # Ricontrollato: fra la prima lettura e qui sono passati minuti, e il
         # caricamento sovrascrive il PDF che nel frattempo puo' essere partito.
         bloccato = cv_bloccato(session, match_id)

@@ -139,6 +139,8 @@ def fit_to_one_page(
             # Il CV che c'e' e' gia' validato: un modello che non risponde non
             # deve buttarlo. Si passa alla densita', e se non basta esce lungo.
             log.warning("compressione fallita, tengo il CV precedente: %s", exc)
+            if exc.usage:
+                report.usi.append(exc.usage)
             break
         report.usi.append(risultato.usage)
         report.compressioni += 1

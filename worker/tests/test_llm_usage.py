@@ -7,11 +7,13 @@ tolta la sessione.
 
 from __future__ import annotations
 
+import importlib
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from jobboard.ai.client import LLMError, LLMResult, LLMUsage
 from jobboard.ai.pricing import (
     PRICING_SETTING_KEY,
     ModelPrice,
@@ -96,15 +98,39 @@ def test_una_riga_puntuale_porta_il_reference_id() -> None:
     assert riga.batch_id is None
 
 
-def test_un_cv_bocciato_porta_con_se_il_consumo_dei_tentativi(tmp_path: Path) -> None:
+def test_un_cv_bocciato_lascia_a_chi_chiama_il_consumo_dei_tentativi(tmp_path: Path) -> None:
     """Senza, chi cattura l'errore non ha niente da registrare: le chiamate sono
     partite lo stesso, e sui costi non comparivano."""
     provider = ProviderFinto(cv(summary="Backend developer with 99 years of experience."))
 
-    with pytest.raises(GenerationError) as errore:
-        generate(provider, profilo(), annuncio(), tmp_path / "cv.pdf", max_tentativi=3)
+    usi: list[LLMUsage] = []
+    with pytest.raises(GenerationError):
+        generate(provider, profilo(), annuncio(), tmp_path / "cv.pdf", max_tentativi=3, usi=usi)
 
-    assert len(errore.value.usi) == provider.chiamate == 3
+    assert len(usi) == provider.chiamate == 3
+
+
+def test_un_modello_che_cade_al_secondo_tentativo_lascia_il_consumo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Il primo tentativo e la risposta scartata del secondo sono pagati entrambi."""
+    esiti: list[Any] = [
+        LLMResult(cv(summary="Backend developer, 99 years."), LLMUsage("finto", 10, 5)),
+        LLMError("risposta vuota", LLMUsage("finto", 20, 0)),
+    ]
+
+    def finto_tailor(*args: Any, **kwargs: Any) -> Any:
+        esito = esiti.pop(0)
+        if isinstance(esito, Exception):
+            raise esito
+        return esito
+
+    # Per modulo e non per percorso: ``jobboard.cv`` esporta una funzione omonima.
+    monkeypatch.setattr(importlib.import_module("jobboard.cv.generate"), "tailor", finto_tailor)
+    usi: list[LLMUsage] = []
+    with pytest.raises(LLMError):
+        generate(ProviderFinto(cv()), profilo(), annuncio(), tmp_path / "cv.pdf", usi=usi)
+    assert [u.input_tokens for u in usi] == [10, 20]
 
 
 # --- pricing --------------------------------------------------------------

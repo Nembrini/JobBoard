@@ -22,6 +22,7 @@ from ..db import session_scope
 from ..models import Job, Match
 
 if TYPE_CHECKING:
+    from ..ai.client import LLMUsage
     from ..cv.generate import GeneratedCV
 
 console = Console()
@@ -94,6 +95,7 @@ def generate_command(
         f"Profilo di {profilo.contact.full_name}, {len(profilo.experiences)} esperienze"
     )
 
+    usi: list[LLMUsage] = []
     try:
         risultato = generate(
             get_provider(settings),
@@ -105,18 +107,19 @@ def generate_command(
             applicant_info=pool,
             tecnologie_annuncio=tecnologie,
             settings=settings,
+            usi=usi,
         )
     except GenerationError as exc:
-        with session_scope() as session:
-            record_cv_usage(session, match_id=match_id, model=settings.model_cv, usi=exc.usi)
         # Il messaggio elenca le affermazioni respinte: e' l'informazione utile,
         # perche' dice se il problema e' il modello o il profilo.
         console.print(f"\n[red]CV rifiutato dal validatore:[/] {exc}")
         raise typer.Exit(1) from exc
+    finally:
+        # Sempre, anche con --no-upload o se il CV non esce: le chiamate sono partite.
+        with session_scope() as session:
+            record_cv_usage(session, match_id=match_id, model=settings.model_cv, usi=usi)
 
-    # Sempre, anche con --no-upload: le chiamate sono partite.
     with session_scope() as session:
-        record_cv_usage(session, match_id=match_id, model=settings.model_cv, usi=risultato.usi)
         # Ricontrollato come nel gestore: durante la generazione puo' essere partita.
         bloccato = cv_bloccato(session, match_id) if upload_pdf else None
 

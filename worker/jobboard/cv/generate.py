@@ -21,7 +21,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ..ai.client import LLMProvider, LLMUsage
+from ..ai.client import LLMError, LLMProvider, LLMUsage
 from ..ai.tailor import TailoredCV, language_for, tailor
 from ..ai.validator import Violazione, feedback, validate
 from ..config import Settings, get_settings
@@ -39,15 +39,7 @@ MAX_TENTATIVI = 3
 
 
 class GenerationError(RuntimeError):
-    """Il CV non e' stato prodotto. Il messaggio dice cosa non tornava.
-
-    ``usi`` sono le chiamate gia' partite: chi cattura l'errore le registra, perche'
-    un CV bocciato costa quanto uno buono.
-    """
-
-    def __init__(self, messaggio: str, usi: list[LLMUsage] | None = None) -> None:
-        super().__init__(messaggio)
-        self.usi = usi or []
+    """Il CV non e' stato prodotto. Il messaggio dice cosa non tornava."""
 
 
 @dataclass
@@ -122,6 +114,7 @@ def generate(
     settings: Settings | None = None,
     max_tentativi: int = MAX_TENTATIVI,
     avanza: object = None,
+    usi: list[LLMUsage] | None = None,
 ) -> GeneratedCV:
     """Genera il CV su misura e lo impagina. Non carica: quello lo fa chi chiama.
 
@@ -131,13 +124,17 @@ def generate(
 
     ``tecnologie_annuncio`` e' lo stack estratto dall'annuncio: il validatore lo usa
     per riconoscere le tecnologie prese in prestito.
+
+    ``usi`` e' la lista di chi chiama, riempita man mano: cosi' il consumo si
+    registra comunque finisca, anche se il modello cade al terzo tentativo o se si
+    rompe la stampa. Un CV mancato costa quanto uno buono.
     """
     settings = settings or get_settings()
     lingua = lingua or language_for(job)
     modello = settings.model_cv
     riporta = avanza if callable(avanza) else None
 
-    usi: list[LLMUsage] = []
+    usi = usi if usi is not None else []
     corrette: list[list[Violazione]] = []
     correzioni: str | None = None
     cv: TailoredCV | None = None
@@ -149,16 +146,21 @@ def generate(
                 20 + (tentativo - 1) * 10,
                 f"scrivo il CV in {lingua} (tentativo {tentativo})",
             )
-        risultato = tailor(
-            provider,
-            profile,
-            job,
-            lingua=lingua,
-            gaps=gaps,
-            applicant_info=applicant_info,
-            model=modello,
-            correzioni=correzioni,
-        )
+        try:
+            risultato = tailor(
+                provider,
+                profile,
+                job,
+                lingua=lingua,
+                gaps=gaps,
+                applicant_info=applicant_info,
+                model=modello,
+                correzioni=correzioni,
+            )
+        except LLMError as exc:
+            if exc.usage:  # il modello ha risposto: la chiamata si paga lo stesso
+                usi.append(exc.usage)
+            raise
         usi.append(risultato.usage)
         cv = risultato.value
 
@@ -180,8 +182,7 @@ def generate(
         dettaglio = "; ".join(str(v) for v in ultime[:5]) or "nessun output dal modello"
         raise GenerationError(
             f"il CV contiene ancora affermazioni non sostenute dal profilo dopo "
-            f"{max_tentativi} tentativi: {dettaglio}",
-            usi,
+            f"{max_tentativi} tentativi: {dettaglio}"
         )
 
     if riporta:

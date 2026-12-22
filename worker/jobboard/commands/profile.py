@@ -31,6 +31,7 @@ from ..config import get_settings
 from ..db import session_scope
 from ..models.enums import LlmUsagePurpose
 from ..schemas import ApplicantInfoBank, ApplicantInfoItem, CandidateAnswers, MasterProfile
+from ..schemas.profile import ALLA_CREAZIONE
 from ..store import (
     StoredProfile,
     load_applicant_info,
@@ -186,7 +187,9 @@ def load_reviewed(
         console.print(f"[red]{target} non esiste.[/] Esegui prima 'jobboard profile import'.")
         raise typer.Exit(1)
 
-    profile = MasterProfile.model_validate_json(target.read_text(encoding="utf-8"))
+    profile = MasterProfile.model_validate_json(
+        target.read_text(encoding="utf-8"), context=ALLA_CREAZIONE
+    )
 
     embedder = get_embedder()
     embedding = embedder.embed_profile(profile.to_embedding_text())
