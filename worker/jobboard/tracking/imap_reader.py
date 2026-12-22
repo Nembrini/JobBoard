@@ -15,15 +15,15 @@ solo per chi resta si fa la seconda chiamata che porta il testo. ``PEEK`` in
 entrambe non marca i messaggi come letti — il worker legge una casella che
 resta anche quella di Filippo.
 
-**Correlazione per dominio azienda o per thread.** Il primo criterio è
-lessicale: i token del nome azienda normalizzato (``job.company_normalized``,
-già calcolato dalla Fase 2 — stessa chiave con cui si fondono due annunci
-duplicati) compaiono nel mittente o nell'oggetto. Non basta da solo: un
-recruiter risponde spesso da un indirizzo Gmail personale che non contiene il
-nome dell'azienda da nessuna parte. Il secondo criterio copre questo caso —
-una mail il cui ``In-Reply-To``/``References`` cita un ``Message-ID`` già
-riconosciuto come correlato resta nello stesso thread anche se il mittente
-cambia.
+**La correlazione pesa le prove, non si limita a trovarle.** Il nome
+dell'azienda può comparire nel dominio del mittente, nel nome visualizzato,
+nell'oggetto; oppure la mail risponde a un thread già riconosciuto, anche da un
+indirizzo Gmail personale. Sono prove di forza diversa (:class:`Evidence`), e
+**un rifiuto attribuito alla candidatura sbagliata è peggio di uno non
+attribuito**: chiude una candidatura viva e spegne il suo promemoria. Prima si
+cercava il nome come pezzo di testo, e «Reply» compariva in ogni ``noreply@``.
+Oggi una prova debole, o due candidature che la mail non distingue, producono
+un evento in timeline e nessun cambio di stato.
 """
 
 from __future__ import annotations
@@ -32,14 +32,18 @@ import datetime as dt
 import email
 import imaplib
 import logging
+import re
+import ssl
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from email.header import decode_header
 from email.message import Message
 from email.utils import parsedate_to_datetime
+from enum import IntEnum
 from typing import Protocol
 
 from ..config import Settings
-from ..pipeline.text import html_to_text, normalize_key
+from ..pipeline.text import html_to_text, normalize_company, normalize_key
 
 log = logging.getLogger(__name__)
 
@@ -61,12 +65,45 @@ class EmailHeader:
     in_reply_to: tuple[str, ...] = field(default_factory=tuple)
 
 
-@dataclass(frozen=True)
-class CandidateEmail:
-    """Una mail che ha superato :func:`looks_related`: da qui in poi la si legge."""
+class Evidence(IntEnum):
+    """Quanto una mail dimostra di riguardare un'azienda. In ordine di forza."""
 
-    header: EmailHeader
-    body_text: str
+    NONE = 0
+    #: Un pezzo del nome, o un nome che è anche una parola comune.
+    WEAK = 1
+    #: Il nome per intero: nel nome visualizzato, nell'oggetto, nell'indirizzo
+    #: che un ATS terzo assegna al cliente (``acme.recruitee.com``).
+    NAME = 2
+    #: Spedita dal dominio dell'azienda.
+    DOMAIN = 3
+    #: Risponde a una mail già attribuita con certezza a questa candidatura.
+    THREAD = 4
+
+
+@dataclass(frozen=True)
+class SentApplication:
+    """Una candidatura spedita, con quel che serve per attribuirle una mail.
+
+    Comprende anche quelle chiuse (``waiting`` falso): non ricevono più niente,
+    ma restano rivali — senza, una mail su una candidatura già chiusa
+    sembrerebbe riguardare l'unica rimasta aperta nella stessa azienda.
+    """
+
+    application_id: int
+    job_title: str
+    company: str
+    company_normalized: str
+    waiting: bool
+    #: Quando è partita: una mail precedente non può riguardarla.
+    submitted: dt.date
+    #: Da quando cercare: l'ultimo controllo, o ``submitted`` se non ce n'è uno.
+    since: dt.date
+    known_message_ids: frozenset[str] = frozenset()
+    #: Mail registrate senza certezza: un thread che parte da qui resta un dubbio.
+    uncertain_message_ids: frozenset[str] = frozenset()
+
+    def awaits(self, header: EmailHeader) -> bool:
+        return self.waiting and header.date >= _inizio(self.since)
 
 
 class MailboxClient(Protocol):
@@ -96,7 +133,15 @@ class ImapMailbox:
     def __init__(self, settings: Settings) -> None:
         try:
             settings.require("gmail_address", "gmail_app_password")
-            self._conn = imaplib.IMAP4_SSL(settings.imap_host, settings.imap_port)
+            # Il contesto di default di ``imaplib`` non verifica il certificato: chi si
+            # mette in mezzo si finge Gmail e riceve la App Password. E senza timeout
+            # una casella che smette di rispondere tiene ferma tutta la coda.
+            self._conn = imaplib.IMAP4_SSL(
+                settings.imap_host,
+                settings.imap_port,
+                ssl_context=ssl.create_default_context(),
+                timeout=30,
+            )
             self._conn.login(settings.gmail_address, settings.gmail_app_password.get_secret_value())
             # readonly=True e' la seconda meta' della promessa "non marca come
             # letto": IMAP la applica gia' senza, ma un client futuro che
@@ -125,7 +170,13 @@ class ImapMailbox:
                 )
                 if stato_fetch != "OK" or not righe or not isinstance(righe[0], tuple):
                     continue
-                intestazione = _parse_header(uid, righe[0][1])
+                try:
+                    intestazione = _parse_header(uid, righe[0][1])
+                except Exception:
+                    # Gli header li scrive chiunque ci mandi posta: uno malformato
+                    # costa quella mail, non la lettura di tutte le altre.
+                    log.warning("header della mail %s illeggibile, scartata", uid, exc_info=True)
+                    continue
                 if intestazione is not None:
                     intestazioni.append(intestazione)
             return intestazioni
@@ -156,76 +207,174 @@ class ImapMailbox:
             pass
 
 
+#: Parole che stanno in un nome d'azienda senza identificarla: "engineering" da
+#: solo non vuol dire Capgemini Engineering, "reply" non vuol dire Reply.
+_GENERICHE = frozenset(
+    {
+        "reply", "mail", "email", "news", "newsletter", "info", "team", "jobs", "careers",
+        "career", "lavoro", "work", "talent", "recruiting", "recruitment", "people",
+        "engineering", "software", "solution", "solutions", "consulting", "service", "services",
+        "system", "systems", "technology", "technologies", "tech", "digital", "data", "cloud",
+        "network", "networks", "media", "studio", "labs", "innovation", "security", "design",
+        "online", "global", "partners", "management", "business", "finance", "energy", "smart",
+        "bank", "banca", "banco", "insurance", "assicurazioni", "informatica", "ingegneria",
+        "consulenza", "servizi", "soluzioni", "sistemi", "tecnologie", "gruppo", "societa",
+        "associati", "universita", "istituto", "fondazione", "italiana", "italiano", "italian",
+        "milano", "roma", "europa",
+    }
+)  # fmt: skip
+
+_INDIRIZZO = re.compile(r"([^\s<>\"@]+)@([\w.-]+)")
+#: "No Reply" come nome visualizzato, "do not reply" nell'oggetto.
+_NON_RISPONDERE = re.compile(r"\b(?:do[\s_-]*not|no)[\s_-]*reply\b", re.IGNORECASE)
+#: Secondi livelli dei suffissi nazionali: in ``acme.co.uk`` il nome è ``acme``.
+_SECONDO_LIVELLO = frozenset({"co", "com", "org", "net", "gov", "ac"})
+
+
 def looks_related(*, company_normalized: str, sender: str, subject: str) -> bool:
-    """Criterio lessicale: un token del nome azienda nel mittente o nell'oggetto.
-
-    Solo token di almeno 4 caratteri: sotto quella soglia restano quasi solo
-    sigle troppo comuni (``"srl"`` è già filtrata da ``normalize_company``, ma
-    un nome come ``"go"`` o ``"acme spa"`` -> ``"go"`` darebbe falsi positivi
-    su qualunque mittente ``@google.com``).
-    """
-    token = [t for t in company_normalized.split() if len(t) >= 4]
-    if not token:
-        return False
-    campo = normalize_key(f"{sender} {subject}")
-    return any(t in campo for t in token)
-
-
-def fetch_candidate_emails(
-    mailbox: MailboxClient,
-    *,
-    since: dt.date,
-    company_normalized: str,
-    known_message_ids: frozenset[str] = frozenset(),
-) -> list[CandidateEmail]:
-    """Gli header nella finestra di tempo che superano la correlazione, con il corpo.
-
-    ``known_message_ids`` sono i ``Message-ID`` già classificati per questa
-    candidatura: una mail il cui thread cita uno di questi resta correlata
-    anche quando il mittente — una risposta da un indirizzo Gmail personale,
-    non dal dominio aziendale — non supera :func:`looks_related` da solo.
-    """
-    intestazioni = select_related(
-        mailbox.search_since(since),
-        since=since,
-        company_normalized=company_normalized,
-        known_message_ids=known_message_ids,
+    """Se la mail nomina l'azienda, con qualunque grado di certezza."""
+    return (
+        company_evidence(company_normalized=company_normalized, sender=sender, subject=subject)
+        > Evidence.NONE
     )
-    return [
-        CandidateEmail(header=intestazione, body_text=mailbox.fetch_body(intestazione.uid))
-        for intestazione in intestazioni
-    ]
+
+
+def company_evidence(*, company_normalized: str, sender: str, subject: str) -> Evidence:
+    """Quanto mittente e oggetto dimostrano che la mail viene da quell'azienda.
+
+    Sempre parole intere. Sotto le quattro lettere un nome non si cerca nemmeno:
+    restano quasi solo sigle, che compaiono ovunque.
+    """
+    unito = company_normalized.replace(" ", "")
+    if len(unito) < 4:
+        return Evidence.NONE
+    distintive = {t for t in company_normalized.split() if len(t) >= 4 and t not in _GENERICHE}
+
+    # L'ultimo indirizzo: il nome visualizzato puo' contenerne un altro.
+    indirizzo = next(reversed(list(_INDIRIZZO.finditer(sender))), None)
+    locale, dominio = indirizzo.groups() if indirizzo else ("", "")
+    visualizzato = _NON_RISPONDERE.sub(" ", sender[: indirizzo.start()] if indirizzo else sender)
+    oggetto = _NON_RISPONDERE.sub(" ", subject)
+
+    principale, sottodomini = _dividi_dominio(dominio)
+    chiave = normalize_company(principale).replace(" ", "")
+    if chiave == unito or chiave in distintive:
+        return Evidence.DOMAIN
+
+    nel_nome = _contiene(visualizzato, company_normalized)
+    nell_oggetto = _contiene(oggetto, company_normalized)
+    if not distintive:
+        # Un nome fatto solo di parole comuni ("Reply", "Digital Solutions")
+        # nel testo non dimostra niente: al di fuori del dominio e' un dubbio.
+        prima = company_normalized.split()[0]
+        trovato = nel_nome or nell_oggetto or (len(prima) >= 4 and _contiene(visualizzato, prima))
+        return Evidence.WEAK if trovato else Evidence.NONE
+
+    if nel_nome or unito in {_unito(p) for p in (locale, *sottodomini)}:
+        return Evidence.NAME
+    if any(chiave.startswith(t) and _e_suffisso(chiave.removeprefix(t)) for t in distintive):
+        return Evidence.NAME
+    if nell_oggetto and (" " in company_normalized or _nome_proprio(oggetto, unito)):
+        return Evidence.NAME
+
+    parole = normalize_key(" ".join((visualizzato, oggetto, locale, dominio))).split()
+    return Evidence.WEAK if distintive.intersection(parole) else Evidence.NONE
+
+
+def _dividi_dominio(dominio: str) -> tuple[str, list[str]]:
+    """``careers.acme.co.uk`` -> ``("acme", ["careers"])``."""
+    parti = dominio.lower().strip(".").split(".")
+    if len(parti) < 2:
+        return "", []
+    fine = -3 if len(parti) > 2 and parti[-2] in _SECONDO_LIVELLO else -2
+    return parti[fine], parti[:fine]
+
+
+def _e_suffisso(resto: str) -> bool:
+    """Se quello che segue il nome in un dominio non ne fa un'altra azienda:
+    ``finconsgroup`` è Fincons, ``primark`` non è Prima."""
+    return resto in _GENERICHE or normalize_company(f"x {resto}") == "x"
+
+
+def _unito(testo: str) -> str:
+    return normalize_key(testo).replace(" ", "")
+
+
+def _contiene(testo: str, frase: str) -> bool:
+    return f" {frase} " in f" {normalize_key(testo)} "
+
+
+def _nome_proprio(oggetto: str, nome: str) -> bool:
+    """Se ``nome`` compare nell'oggetto con la maiuscola, e non perché apre la frase.
+
+    Un'azienda può chiamarsi "Prima" o "Subito": "Esito prima selezione" non la
+    nomina, "Candidatura in Prima" sì.
+    """
+    return not oggetto.isupper() and any(
+        parola[0].isupper() and normalize_key(parola) == nome
+        for parola in re.findall(r"\w+", oggetto)[1:]
+    )
 
 
 def select_related(
-    headers: list[EmailHeader],
-    *,
-    since: dt.date,
-    company_normalized: str,
-    known_message_ids: frozenset[str] = frozenset(),
-) -> list[EmailHeader]:
-    """La parte pura di :func:`fetch_candidate_emails`, senza I/O.
+    header: EmailHeader, sent: Sequence[SentApplication]
+) -> tuple[list[SentApplication], bool]:
+    """Le candidature a cui la mail può riferirsi, e se la prova è certa.
 
-    Separata perché il gestore ``check_email`` fa **una** ricerca IMAP con la
-    data più antica fra tutte le candidature in attesa — aprire una
-    connessione e una ``SEARCH`` per ognuna sarebbe lento e non necessario —
-    e poi filtra la stessa lista di header per ciascuna, con il proprio
-    ``since`` e i propri ``known_message_ids``.
+    Tornano solo quelle con la prova più forte: se una mail arriva dal dominio di
+    Beta, che la firmi un Marco Ferrari non la rende una risposta della Ferrari.
+    Più di una vuol dire che resta da scegliere (:func:`pick_by_title`).
+
+    Puro, senza I/O: il gestore fa **una** ricerca IMAP con la data più antica fra
+    le candidature in attesa — una per ciascuna sarebbe lento e non necessario — e
+    passa di qui ogni header prima di decidere se scaricarne il corpo.
     """
-    soglia = dt.datetime.combine(since, dt.time.min, tzinfo=dt.UTC)
-    scelti = []
-    for intestazione in headers:
-        if intestazione.date < soglia:
-            continue
-        per_dominio = looks_related(
-            company_normalized=company_normalized,
-            sender=intestazione.sender,
-            subject=intestazione.subject,
-        )
-        per_thread = bool(known_message_ids.intersection(intestazione.in_reply_to))
-        if per_dominio or per_thread:
-            scelti.append(intestazione)
-    return scelti
+    prove = {
+        c.application_id: _evidence(header, c) for c in sent if header.date >= _inizio(c.submitted)
+    }
+    massima = max(prove.values(), default=Evidence.NONE)
+    if massima is Evidence.NONE:
+        return [], False
+    return [c for c in sent if prove.get(c.application_id) is massima], massima >= Evidence.NAME
+
+
+def pick_by_title(
+    sent: Sequence[SentApplication], subject: str, body: str
+) -> SentApplication | None:
+    """L'unica candidatura il cui titolo compare nella mail, o ``None`` se non distingue.
+
+    Prima l'oggetto: il corpo può citare anche le altre posizioni aperte.
+    """
+    for testo in (subject, body):
+        resto = f" {normalize_key(testo)} "
+        nominati = set()
+        # Dal titolo più lungo, e togliendolo dal testo una volta trovato:
+        # "Senior Backend Developer" non nomina anche "Backend Developer".
+        for titolo in sorted({normalize_key(c.job_title) for c in sent}, key=len, reverse=True):
+            if titolo and f" {titolo} " in resto:
+                nominati.add(titolo)
+                resto = resto.replace(f" {titolo} ", " | ")
+        scelte = [c for c in sent if normalize_key(c.job_title) in nominati]
+        if scelte:
+            return scelte[0] if len(scelte) == 1 else None
+    return None
+
+
+def _evidence(header: EmailHeader, candidatura: SentApplication) -> Evidence:
+    if candidatura.known_message_ids.intersection(header.in_reply_to):
+        return Evidence.THREAD
+    prova = company_evidence(
+        company_normalized=candidatura.company_normalized,
+        sender=header.sender,
+        subject=header.subject,
+    )
+    if candidatura.uncertain_message_ids.intersection(header.in_reply_to):
+        return max(prova, Evidence.WEAK)
+    return prova
+
+
+def _inizio(giorno: dt.date) -> dt.datetime:
+    return dt.datetime.combine(giorno, dt.time.min, tzinfo=dt.UTC)
 
 
 def _parse_header(uid: str, grezzo: bytes) -> EmailHeader | None:
@@ -270,10 +419,9 @@ def _parse_date(valore: str | None) -> dt.datetime | None:
 
 def _decode(intestazione: str) -> str:
     """``From``/``Subject`` possono arrivare MIME-encoded (``=?UTF-8?B?...?=``)."""
-    pezzi = decode_header(intestazione)
     return "".join(
-        pezzo.decode(codifica or "utf-8", errors="replace") if isinstance(pezzo, bytes) else pezzo
-        for pezzo, codifica in pezzi
+        _decode_bytes(pezzo, codifica) if isinstance(pezzo, bytes) else pezzo
+        for pezzo, codifica in decode_header(intestazione)
     )
 
 
@@ -302,8 +450,13 @@ def _decode_part(parte: Message) -> str:
     payload = parte.get_payload(decode=True)
     if not isinstance(payload, bytes):
         return str(parte.get_payload())
-    codifica = parte.get_content_charset() or "utf-8"
+    return _decode_bytes(payload, parte.get_content_charset())
+
+
+def _decode_bytes(grezzo: bytes, codifica: str | None) -> str:
     try:
-        return payload.decode(codifica, errors="replace")
-    except LookupError:  # charset dichiarato ma sconosciuto a Python
-        return payload.decode("utf-8", errors="replace")
+        return grezzo.decode(codifica or "utf-8", errors="replace")
+    except LookupError:
+        # Un charset dichiarato ma sconosciuto a Python, oppure ``unknown-8bit``:
+        # e' cosi' che ``email`` chiama gli accenti scritti senza codificarli.
+        return grezzo.decode("utf-8", errors="replace")
