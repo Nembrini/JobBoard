@@ -1,6 +1,6 @@
 import "server-only";
 
-import { and, count, eq, ne, or } from "drizzle-orm";
+import { and, count, eq, ne, or, sql } from "drizzle-orm";
 
 import { getDb } from "@/db";
 import {
@@ -90,6 +90,7 @@ export type CvGenerato = {
   informazioni: InformazioneAggiuntiva[];
   /** Il pool non supera la validazione: una fonte assente non vuol dire cancellata. */
   poolIllegibile: boolean;
+  /** Anche la versione del documento: l'approvazione la riporta indietro. */
   aggiornatoIl: Date;
 };
 
@@ -160,14 +161,26 @@ export async function getGeneratedCv(matchId: number): Promise<CvGenerato | null
  * niente, e riportarla indietro nel ciclo di vita nasconderebbe il fatto che è
  * partita davvero. La condizione sta nella query: fra una lettura e la
  * scrittura il worker può aver cambiato lo stato. `false` se non ha aggiornato.
+ *
+ * `versione` è l'`aggiornatoIl` del CV mostrato: una scheda rimasta aperta mentre
+ * il CV veniva rigenerato altrove approverebbe un documento mai letto. In
+ * `cv_ready` tocca la riga solo la generazione. Il confronto è al millisecondo
+ * perché `updated_at` ha i microsecondi e `Date` li perde: con un'uguaglianza
+ * secca non si approverebbe mai niente.
  */
-export async function approveApplication(matchId: number): Promise<boolean> {
+export async function approveApplication(matchId: number, versione: Date): Promise<boolean> {
   await guard();
 
   const aggiornate = await getDb()
     .update(application)
     .set({ status: "approved", updatedAt: new Date() })
-    .where(and(eq(application.matchId, matchId), eq(application.status, "cv_ready")))
+    .where(
+      and(
+        eq(application.matchId, matchId),
+        eq(application.status, "cv_ready"),
+        sql`date_trunc('milliseconds', ${application.updatedAt}) = ${versione.toISOString()}::timestamptz`,
+      ),
+    )
     .returning({ id: application.id });
 
   return aggiornate.length > 0;

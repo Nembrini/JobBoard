@@ -101,11 +101,14 @@ export function CvPanel({
   }
 
   function approva() {
+    if (!cv) return;
     setErrore(null);
     startTransition(async () => {
-      const esito = await approvaCandidatura(matchId);
+      const esito = await approvaCandidatura(matchId, cv.aggiornatoIl);
       if (!esito.ok) {
         setErrore(esito.errore);
+        // Di solito il CV è cambiato altrove: si mostra quello da rileggere.
+        router.refresh();
         return;
       }
       router.refresh();
