@@ -268,10 +268,11 @@ def test_i_dati_personali_non_stanno_sulla_riga_di_comando(
 def test_pagina_irraggiungibile_e_un_errore_leggibile(
     figli: list[subprocess.Popen[bytes]], tmp_path: Path
 ) -> None:
-    with pytest.raises(PrepareError, match=r"apertura di http://127\.0\.0\.1:9/ fallita"):
+    with pytest.raises(PrepareError, match=r"apertura di http://127\.0\.0\.1:9/ fallita") as errore:
         prepare_application(
             "http://127.0.0.1:9/", FieldPlan(), (), tmp_path / "f.png", headless=True
         )
+    assert not errore.value.finestra_aperta
     # Nessuna finestra da rivedere: il figlio non deve restare in giro.
     assert figli[0].wait(timeout=15) == 0
 
@@ -310,3 +311,51 @@ def test_un_figlio_che_muore_e_un_errore_leggibile(
     monkeypatch.setattr(browser.subprocess, "Popen", muore)
     with pytest.raises(PrepareError, match="memoria finita"):
         prepare_application("http://x/", FieldPlan(), (), tmp_path / "f.png", headless=True)
+
+
+def _figlio_guasto(monkeypatch: pytest.MonkeyPatch, guasto: str) -> None:
+    """Il figlio vero, con un pezzo rotto da ``guasto`` prima di partire.
+
+    Si avvolge il ``Popen`` che c'e' gia' (quello di ``figli``), cosi' il processo
+    viene comunque chiuso a fine test.
+    """
+    codice = (
+        "from jobboard.apply import browser\n"
+        "def rotto(*args, **kwargs):\n"
+        "    raise TimeoutError('Timeout 30000ms exceeded')\n"
+        f"{guasto}\n"
+        "browser._figlio()\n"
+    )
+    registra = browser.subprocess.Popen
+
+    def avvolto(_args: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
+        return registra([sys.executable, "-c", codice], **kwargs)
+
+    monkeypatch.setattr(browser.subprocess, "Popen", avvolto)
+
+
+def test_uno_screenshot_che_non_riesce_non_butta_il_form_compilato(
+    sito: Sito,
+    figli: list[subprocess.Popen[bytes]],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Un font che non arriva blocca lo screenshot per 30 secondi, a form gia' scritto."""
+    _figlio_guasto(monkeypatch, "from playwright.sync_api import Page; Page.screenshot = rotto")
+    esito = prepare_application(sito.url, _piano(tmp_path), (), tmp_path / "f.png", headless=True)
+    assert esito.screenshot_path is None
+    assert "first_name" in esito.filled
+    assert sito.aperte() == 1
+
+
+def test_una_compilazione_caduta_a_meta_dice_che_la_finestra_e_aperta(
+    sito: Sito,
+    figli: list[subprocess.Popen[bytes]],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _figlio_guasto(monkeypatch, "browser._upload_resume = rotto")
+    with pytest.raises(PrepareError, match="compilazione fallita") as errore:
+        prepare_application(sito.url, _piano(tmp_path), (), tmp_path / "f.png", headless=True)
+    assert errore.value.finestra_aperta
+    assert sito.aperte() == 1

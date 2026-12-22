@@ -71,6 +71,7 @@ def reparse_profile(ctx: Contesto) -> dict[str, Any]:
     # Import ritardati: fastembed carica un modello ONNX da 120 MB e il client
     # LLM legge la configurazione. Nessuna delle due cose serve a un worker che
     # sta solo scrivendo il battito.
+    from .ai.client import LLMError
     from .ai.embeddings import get_embedder
     from .cv import extract, structure
 
@@ -97,7 +98,20 @@ def reparse_profile(ctx: Contesto) -> dict[str, Any]:
             )
 
         ctx.avanza(45, f"{documento.char_count} caratteri estratti, struttura in corso")
-        profilo, avvisi, usage = structure(documento)
+        try:
+            profilo, avvisi, usage = structure(documento)
+        except LLMError as exc:
+            if exc.usage:  # il modello ha risposto: la chiamata si paga lo stesso
+                with session_scope() as session:
+                    record_llm_usage(
+                        session,
+                        purpose=LlmUsagePurpose.CV_STRUCTURE,
+                        model=exc.usage.model,
+                        calls=1,
+                        input_tokens=exc.usage.input_tokens,
+                        output_tokens=exc.usage.output_tokens,
+                    )
+            raise
 
         ctx.avanza(80, "calcolo il vettore del profilo")
         embedder = get_embedder()
@@ -378,6 +392,27 @@ def cv_bloccato(session: Session, match_id: int) -> str | None:
     )
 
 
+def registra_consumo_cv(match_id: int, model: str, usi: list[LLMUsage]) -> None:
+    """``record_cv_usage`` in una transazione sua, che non solleva.
+
+    Si chiama da un ``finally``: con il database che non risponde, il suo errore
+    sostituirebbe il ``TaskError`` definitivo e il task rifarebbe tutte le chiamate.
+    """
+    try:
+        with session_scope() as session:
+            record_cv_usage(session, match_id=match_id, model=model, usi=usi)
+    except Exception:
+        # I numeri restano almeno nel log.
+        log.warning(
+            "consumo del CV per il match %d non registrato: %d chiamate, %d token in, %d out",
+            match_id,
+            len(usi),
+            sum(u.input_tokens for u in usi),
+            sum(u.output_tokens for u in usi),
+            exc_info=True,
+        )
+
+
 @handler(TaskType.GENERATE_CV)
 def generate_cv(ctx: Contesto) -> dict[str, Any]:
     """Scrive il CV su misura per un annuncio e lo mette nel bucket (Fase 6).
@@ -466,8 +501,7 @@ def generate_cv(ctx: Contesto) -> dict[str, Any]:
         raise TaskError(str(exc), definitivo=True) from exc
     finally:
         # Comunque sia finita, e prima di caricare: le chiamate sono gia' state fatte.
-        with session_scope() as session:
-            record_cv_usage(session, match_id=match_id, model=settings.model_cv, usi=usi)
+        registra_consumo_cv(match_id, settings.model_cv, usi)
 
     with session_scope() as session:
         # Ricontrollato: fra la prima lettura e qui sono passati minuti, e il
@@ -597,6 +631,7 @@ def apply_to_job(ctx: Contesto) -> dict[str, Any]:
     from .apply.fields import build_plan
     from .apply.guardrails import check_daily_cap, check_new_company
     from .config import get_settings
+    from .pipeline.ingest import _inizio_giorno
 
     settings = get_settings()
 
@@ -639,7 +674,8 @@ def apply_to_job(ctx: Contesto) -> dict[str, Any]:
         tier = decide_tier(job)
         candidatura.tier = tier
 
-        mezzanotte = utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+        # La mezzanotte di Roma, come per i budget delle fonti.
+        mezzanotte = _inizio_giorno(utcnow())
         preparate_oggi = (
             session.scalar(
                 select(func.count())
@@ -734,20 +770,33 @@ def apply_to_job(ctx: Contesto) -> dict[str, Any]:
                     headless=False,
                 )
             except PrepareError as exc:
+                messaggio = str(exc)
+                if exc.finestra_aperta:
+                    messaggio = (
+                        "la finestra del browser e' rimasta aperta con quello che era gia' "
+                        "scritto: controllala sul PC, completa a mano e, dopo l'invio, premi "
+                        "«Segna come inviata». Non ritento, ne aprirei un'altra. "
+                        f"Motivo: {exc}"
+                    )
                 with session_scope() as session:
                     riga = session.get(Application, candidatura.id)
                     if riga is not None:
-                        riga.error = str(exc)[:4000]
+                        riga.error = messaggio[:4000]
+                        if exc.finestra_aperta and riga.status in _PREPARABILE:
+                            # «Segna come inviata» la dashboard la offre solo da
+                            # qui, e non a una riga che risulta prova a vuoto.
+                            riga.status = ApplicationStatus.NEEDS_HUMAN
+                            riga.was_dry_run = False
                         session.add(
                             ApplicationEvent(
                                 application_id=riga.id,
                                 event_type=ApplicationEventType.PREPARE_FAILED,
                                 occurred_at=utcnow(),
-                                note=str(exc)[:500],
+                                note=messaggio[:500],
                                 payload={"tier": tier.value},
                             )
                         )
-                raise TaskError(str(exc)) from exc
+                raise TaskError(messaggio, definitivo=exc.finestra_aperta) from exc
 
             ctx.avanza(90, "form pronto, salvo lo screenshot")
             risultato = {
@@ -757,7 +806,9 @@ def apply_to_job(ctx: Contesto) -> dict[str, Any]:
                 "fields_filled": preparato.filled,
                 "fields_unmatched": preparato.unmatched,
                 "resume_uploaded": preparato.resume_uploaded,
-                "screenshot_path": str(preparato.screenshot_path),
+                "screenshot_path": (
+                    str(preparato.screenshot_path) if preparato.screenshot_path else None
+                ),
                 # Detto qui perche' finisce in `task.result` e la dashboard lo mostra.
                 "next": "Apri il browser sul PC, controlla il form e premi invia tu.",
             }
@@ -975,7 +1026,7 @@ def run_email_check(
     """
     # Import ritardati: il client LLM e imaplib non devono pesare su un
     # worker che sta solo scrivendo il battito.
-    from .ai.client import LLMTemporaryError, get_provider
+    from .ai.client import LLMError, LLMTemporaryError, get_provider
     from .models.enums import EmailClass
     from .tracking.classifier import classify, is_new_message, next_status
     from .tracking.followup import find_due, send_followup_reminders
@@ -1033,7 +1084,8 @@ def run_email_check(
     gia_lette = frozenset[str]().union(
         *(c.known_message_ids | c.uncertain_message_ids for c in inviate)
     )
-    esiti: list[tuple[EmailHeader, list[int], bool, EmailClass, str]] = []
+    # Classe ``None``: il modello ha rifiutato la mail, la legge Filippo.
+    esiti: list[tuple[EmailHeader, list[int], bool, EmailClass | None, str]] = []
     rimandate: set[int] = set()
     errore: Exception | None = None
     chiamate_llm = 0
@@ -1089,20 +1141,30 @@ def run_email_check(
                 rimandate |= _ids_in_attesa(da_leggere[indice:])
                 break
             except Exception as exc:
-                errore = exc
-                rimandate |= {c.application_id for c in destinatarie}
                 log.warning("mail %s non classificata", intestazione.uid, exc_info=True)
-                continue
+                usage = exc.usage if isinstance(exc, LLMError) else None
+                if usage is None:
+                    # Nessuna risposta (chiave, modello, guasto imprevisto): la
+                    # colpa puo' non essere della mail, che si rilegge.
+                    errore = exc
+                    rimandate |= {c.application_id for c in destinatarie}
+                    continue
+                # Ha risposto e la risposta si butta (filtro, JSON rotto): al giro
+                # dopo succederebbe uguale, e la data non avanzerebbe mai.
+                classe, riassunto = None, "Mail non classificata, leggila tu"
+            else:
+                usage = risultato.usage
+                classe, riassunto = risultato.value.classification, risultato.value.summary
             chiamate_llm += 1
-            token_in += risultato.usage.input_tokens
-            token_out += risultato.usage.output_tokens
+            token_in += usage.input_tokens
+            token_out += usage.output_tokens
             esiti.append(
                 (
                     intestazione,
                     [c.application_id for c in destinatarie],
-                    certa,
-                    risultato.value.classification,
-                    risultato.value.summary,
+                    certa and classe is not None,
+                    classe,
+                    riassunto,
                 )
             )
             _step(
@@ -1138,15 +1200,18 @@ def run_email_check(
                     continue
                 nota = (
                     riassunto
-                    if certa
+                    if certa or classe is None
                     else f"Abbinamento incerto, stato non modificato: {riassunto}"
                 )
                 payload: dict[str, Any] = {
                     "message_id": intestazione.message_id,
                     "from": intestazione.sender,
                     "subject": intestazione.subject,
-                    "classification": classe.value,
                 }
+                if classe is not None:
+                    # Senza, ``ultimo_contatto`` la conta: meglio di una ``other``,
+                    # che farebbe scrivere «nessuna risposta» con una risposta in casella.
+                    payload["classification"] = classe.value
                 if not certa:
                     # Letto da ``_inviata``: una risposta nello stesso thread non
                     # deve diventare certa perche' il dubbio e' stato registrato.
@@ -1166,9 +1231,9 @@ def run_email_check(
                     # dubbia: meglio un promemoria in ritardo di uno falso.
                     riga.follow_up_due_at = None
                 precedente = riga.status
-                if certa:
+                if certa and classe is not None:
                     riga.status = next_status(riga.status, classe)
-                if riga.status is not precedente:
+                if riga.status is not precedente and classe is not None:
                     cambi_stato += 1
                     session.add(
                         ApplicationEvent(
