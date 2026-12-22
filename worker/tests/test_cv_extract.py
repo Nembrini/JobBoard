@@ -89,12 +89,12 @@ def test_pick_best_prefers_the_extraction_that_kept_the_numbers() -> None:
     """Regressione su un caso reale.
 
     Su un CV vero pypdfium2 ha prodotto un testo di qualita' superiore ma senza
-    la cifra "239": "distribuite su circa 239 robot" diventava "circa robot".
+    una cifra: "circa 512 pezzi" diventava "circa pezzi".
     Le cifre sono i Result dei bullet ACR, quindi vincono sulla prosa.
     """
-    lost = _Candidate("pypdfium2", "Distribuite su circa robot e macchine presso 1000 clienti.", 1)
+    lost = _Candidate("pypdfium2", "Prodotti circa pezzi al giorno per 90 clienti.", 1)
     kept = _Candidate(
-        "pdfplumber", "Distribuite su circa 239 robot e macchine presso 1000 clienti.", 1
+        "pdfplumber", "Prodotti circa 512 pezzi al giorno per 90 clienti.", 1
     )
 
     assert _pick_best([lost, kept]).method == "pdfplumber"
@@ -154,7 +154,7 @@ def test_pick_best_rejects_extraction_that_lost_word_boundaries() -> None:
     """
     fused = _Candidate(
         "pdfplumber",
-        "macchinedatagliolaser,distribuitesucirca239robotemacchinepressooltre1000clienti.",
+        "macchineperilconfezionamento,prodottiincirca512esemplaripressooltre90clienti.",
         1,
     )
     readable = _Candidate(

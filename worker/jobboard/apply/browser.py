@@ -28,6 +28,7 @@ import threading
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 from .fields import FieldPlan
 from .heuristics import DetectedField, FieldKind, find_resume_field, match_fields
@@ -302,6 +303,11 @@ def prepare_application(
     ``headless`` esiste solo per i test: nell'uso vero resta sempre ``False``,
     la finestra deve essere visibile perche' e' li' che avviene la revisione.
     """
+    # Il link viene da un annuncio scritto da altri: Chromium apre anche ``file://``,
+    # e su Windows un ``file://host/x`` si collega a quell'host come disco di rete.
+    if urlsplit(apply_url).scheme.lower() not in ("http", "https"):
+        raise PrepareError(f"il link del form non e' un indirizzo web: {apply_url[:200]}")
+
     # Percorsi assoluti: il figlio parte da un'altra cartella.
     screenshot_path = screenshot_path.resolve()
     screenshot_path.parent.mkdir(parents=True, exist_ok=True)
@@ -415,7 +421,9 @@ def _figlio() -> None:
             # Nei test non c'e' nessuno che chiuda la finestra: lo fa la pagina,
             # cosa che Chromium di norma vieta a quelle non aperte da uno script.
             args = ["--blink-settings=allowScriptsToCloseWindows=true"] if headless else []
-            browser = p.chromium.launch(headless=headless, args=args)
+            # Playwright di suo parte senza sandbox: qui si aprono siti di terzi, su
+            # un PC che ha accanto il ``.env`` e i CV.
+            browser = p.chromium.launch(headless=headless, args=args, chromium_sandbox=True)
             page = browser.new_page()
             page.goto(apply_url, wait_until="load", timeout=30000)
         except Exception as exc:

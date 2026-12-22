@@ -43,6 +43,9 @@ dependencies = [
     "python-docx>=1.1",
     "beautifulsoup4>=4.12",
     "lxml>=5.3",
+    # Non importata da noi: la usa httpx. Prima di questa versione si fida di una
+    # CA con le chiavi compromesse (CVE-2026-144304).
+    "certifi>=2026.10.19",
     "py3langid>=0.3",
 
     # --- generazione CV ---

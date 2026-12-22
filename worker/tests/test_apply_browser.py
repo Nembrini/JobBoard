@@ -276,6 +276,15 @@ def test_pagina_irraggiungibile_e_un_errore_leggibile(
     assert figli[0].wait(timeout=15) == 0
 
 
+@pytest.mark.parametrize("link", ["file://host/x", "javascript:alert(1)", "x.example/lavora"])
+def test_un_link_che_non_e_un_indirizzo_web_non_apre_il_browser(
+    figli: list[subprocess.Popen[bytes]], tmp_path: Path, link: str
+) -> None:
+    with pytest.raises(PrepareError, match="non e' un indirizzo web"):
+        prepare_application(link, FieldPlan(), (), tmp_path / "f.png", headless=True)
+    assert figli == []
+
+
 def test_un_figlio_che_non_risponde_viene_fermato(
     sito: Sito,
     figli: list[subprocess.Popen[bytes]],

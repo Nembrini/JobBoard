@@ -18,7 +18,7 @@ from tests.test_matching import make_job
 from tests.test_pipeline import _normalized, _raw
 
 MILANO = MatchCriteria(provinces=("MI",))
-#: Le province di Filippo da quando vive a Vimercate.
+#: Piu' province vicine, come in un uso vero.
 ZONA = MatchCriteria(provinces=("MI", "MB", "LC"))
 
 

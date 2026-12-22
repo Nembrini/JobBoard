@@ -93,8 +93,8 @@ def _extract_pdf(path: Path) -> ExtractedDocument:
 
     Girano sempre tutti e due, anche quando il primo sembra riuscito: su un CV
     reale ``pypdfium2`` ha prodotto un testo dall'aspetto perfetto (qualita'
-    0.98) **perdendo silenziosamente una cifra** — "circa 239 robot" diventava
-    "circa robot". Un'euristica che misura solo quanto il testo somiglia a
+    0.98) **perdendo silenziosamente una cifra** — "circa 512 pezzi" diventava
+    "circa pezzi". Un'euristica che misura solo quanto il testo somiglia a
     prosa non puo' accorgersene.
 
     Il costo e' irrilevante: un CV e' 1-2 pagine, pdfplumber impiega ~160 ms, e
