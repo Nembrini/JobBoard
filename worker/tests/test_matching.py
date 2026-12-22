@@ -26,7 +26,7 @@ from jobboard.ai.rubric import (
     neutralize_unknowable,
     weighted_total,
 )
-from jobboard.models import Job
+from jobboard.models import Job, JobRequirements
 from jobboard.models.enums import AtsType, ContractType, SalaryPeriod, Seniority, WorkMode
 from jobboard.pipeline import criteria as criteria_mod
 from jobboard.pipeline import rank as rank_mod
@@ -723,6 +723,15 @@ def test_requirement_fields_turn_languages_into_a_mapping() -> None:
     )
     campi = valutazione.requirement_fields()
     assert campi["languages_required"] == {"de": "B2", "en": "C1"}
+
+
+def test_remote_policy_entra_nella_sua_colonna() -> None:
+    """Il modello scrive quanto vuole, la colonna no: un testo piu' lungo farebbe
+    fallire il salvataggio di tutti gli annunci della stessa transazione."""
+    lunghezza = JobRequirements.__table__.c.remote_policy.type.length
+    campi = _assessment(remote_policy="x" * 1000).requirement_fields()
+    assert campi["remote_policy"] == "x" * lunghezza
+    assert _assessment(remote_policy=None).requirement_fields()["remote_policy"] is None
 
 
 def test_no_control_characters_in_the_source() -> None:

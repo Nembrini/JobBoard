@@ -27,11 +27,12 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
-from typing import Any
+from typing import Any, cast
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from sqlalchemy import String
 
-from ..models import Job
+from ..models import Job, JobRequirements
 from ..schemas import MasterProfile
 from .client import LLMProvider, LLMResult
 
@@ -64,6 +65,10 @@ NEUTRAL = 50
 #: privacy e dichiarazioni di pari opportunità, che occupano token e non
 #: cambiano il giudizio.
 _MAX_DESCRIPTION_CHARS = 12_000
+
+#: Letta dalla colonna e non ricopiata: un numero scritto qui resterebbe indietro
+#: alla prima migration.
+_MAX_REMOTE_POLICY_CHARS = cast(String, JobRequirements.__table__.c.remote_policy.type).length
 
 
 class _Response(BaseModel):
@@ -186,7 +191,9 @@ class JobAssessment(_Response):
             "languages_required": {
                 lingua.code.lower(): lingua.level for lingua in self.languages_required
             },
-            "remote_policy": self.remote_policy,
+            # Il modello non conosce la larghezza della colonna, e un testo troppo
+            # lungo annullerebbe il salvataggio di tutti gli altri annunci.
+            "remote_policy": self.remote_policy and self.remote_policy[:_MAX_REMOTE_POLICY_CHARS],
             "requires_work_authorization": self.requires_work_authorization,
             "red_flags": self.red_flags,
         }
