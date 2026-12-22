@@ -543,9 +543,34 @@ def _salary(job: RawJob) -> salary_mod.Salary:
     return salary_mod.NOT_STATED
 
 
+#: Parole di servizio delle lingue dei mercati cercati, senza quelle che stanno
+#: anche nei nomi di tecnologie ("on", "as": "Ruby on Rails", "Infrastructure as Code").
+_PAROLE_DI_SERVIZIO = frozenset(
+    """
+    the and of to in for with we you our are be will your an
+    il la le di che per con del della dei nel nella un una gli siamo sono
+    der die das und mit für wir sie ist sind ein eine einen zu auf den dem
+    les des et pour avec nous vous est une dans aux
+    el los las y para que
+    de het een en van voor met wij je zijn
+    os um uma com não em do da
+    w z na do się oraz jest dla
+    och att det som för med og til af
+    """.split()  # noqa: SIM905
+)
+#: Sotto queste parole un testo deve mostrare la sua lingua; sopra, basta il modello.
+_TESTO_BREVE = 80
+
+
 def detect_language(text: str) -> str | None:
     """Lingua dell'annuncio: serve al filtro dello Stadio 0 e alla lingua del CV."""
     if len(text) < 40:
+        return None
+    # Il classificatore risponde anche a un elenco di tecnologie, e sicuro di sé
+    # ("Java, Spring Boot, Docker" è tedesco al 99%): la lingua decide lo scarto
+    # e la lingua del CV, quindi senza prove resta ignota.
+    parole = re.findall(r"[^\W\d_]+", text[:4000].lower())
+    if len(parole) < _TESTO_BREVE and len(_PAROLE_DI_SERVIZIO.intersection(parole)) < 2:
         return None
     try:
         import py3langid

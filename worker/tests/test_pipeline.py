@@ -361,6 +361,47 @@ def test_the_declared_country_wins_over_the_text() -> None:
     assert norm.split_location("Zurich, Germany", "CH")[2] == "CH"
 
 
+# --- lingua -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "testo",
+    [
+        "Java, Spring Boot, Kubernetes, Docker, PostgreSQL",
+        "Python Django REST Kafka Redis AWS Terraform Jenkins",
+        "- Java\n- Spring\n- Hibernate\n- Maven\n- Git\n- Jira\n- Scrum",
+        "Angular, TypeScript, RxJS, NgRx, Jest, Cypress, Webpack",
+        "react node mongodb graphql docker kubernetes aws",
+        "Senior Backend Engineer Java Spring Microservices",
+        "Tech stack: Go, gRPC, Prometheus, Grafana, Helm, ArgoCD",
+        "Ruby on Rails, Infrastructure as Code, Spring in Action",
+    ],
+)
+def test_un_elenco_di_tecnologie_non_ha_una_lingua(testo: str) -> None:
+    """Il classificatore risponde comunque: il primo è "tedesco" al 99%."""
+    assert norm.detect_language(testo) is None
+
+
+@pytest.mark.parametrize(
+    ("testo", "lingua"),
+    [
+        ("Cerchiamo uno sviluppatore Java con esperienza in Spring.", "it"),
+        ("We are looking for a Python developer to join our team.", "en"),
+        ("Wir suchen einen Entwickler mit Erfahrung in Java.", "de"),
+        ("Nous recherchons un développeur Java pour notre équipe.", "fr"),
+        ("Buscamos un desarrollador Java para el equipo de Madrid.", "es"),
+    ],
+)
+def test_una_frase_breve_ha_la_sua_lingua(testo: str, lingua: str) -> None:
+    assert norm.detect_language(testo) == lingua
+
+
+def test_un_testo_lungo_non_ha_bisogno_di_prove() -> None:
+    """Le parole di servizio coprono poche lingue: vale solo per i testi brevi."""
+    testo = "Tapasztalt programozót keresünk budapesti csapatunkba. " * 20
+    assert norm.detect_language(testo) == "hu"
+
+
 # --- retribuzione -------------------------------------------------------------
 
 
