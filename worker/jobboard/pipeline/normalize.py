@@ -213,13 +213,13 @@ _FULL_REMOTE = re.compile(
 #: "Non è previsto il full remote": la negazione sta poco prima, nella stessa
 #: frase. "Senza vincoli di sede" e "nessun obbligo" invece promettono, non negano.
 _NEGAZIONE = re.compile(
-    r"\b(?:(?:non?|not)(?!\s+solo\b|\s+only\b|[- ]?code\b)|cannot|can't|isn't"
+    r"\b(?:(?:non?|not)(?!\s+solo\b|\s+only\b|[- ]?code\b)|cannot|\w+n['\u2019]t"
     r"|(?:senza|without|nessun\w*)(?!\s+(?:\w+\s+)?(?:vincol|obblig|limit|problem|constraint)))\b",
     re.IGNORECASE,
 )
 #: "Lo smart working non è previsto": la negazione può anche seguire.
 _NEGAZIONE_DOPO = re.compile(
-    r"\s*(?:(?:work|working)\s+)?(?:(?:è|is)\s+)?(?:non|not|isn't)\s+(?:(?:è|is)\s+)?"
+    r"\s*(?:(?:work|working)\s+)?(?:(?:è|e'|is)\s+)?(?:non|not|isn't)\s+(?:(?:è|e'|is)\s+)?"
     r"(?:previst|possibil|disponibil|consentit|ammess"
     r"|available|possible|offered|supported|an option)",
     re.IGNORECASE,
