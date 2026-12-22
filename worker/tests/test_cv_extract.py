@@ -93,9 +93,7 @@ def test_pick_best_prefers_the_extraction_that_kept_the_numbers() -> None:
     Le cifre sono i Result dei bullet ACR, quindi vincono sulla prosa.
     """
     lost = _Candidate("pypdfium2", "Prodotti circa pezzi al giorno per 90 clienti.", 1)
-    kept = _Candidate(
-        "pdfplumber", "Prodotti circa 512 pezzi al giorno per 90 clienti.", 1
-    )
+    kept = _Candidate("pdfplumber", "Prodotti circa 512 pezzi al giorno per 90 clienti.", 1)
 
     assert _pick_best([lost, kept]).method == "pdfplumber"
     assert _pick_best([kept, lost]).method == "pdfplumber", "l'ordine non deve contare"
@@ -104,7 +102,7 @@ def test_pick_best_prefers_the_extraction_that_kept_the_numbers() -> None:
 def test_pick_best_rejects_a_candidate_whose_prose_collapsed() -> None:
     """Recuperare una cifra non vale un testo illeggibile."""
     prose = _Candidate("pypdfium2", "\n".join(["Progettato un servizio di fatturazione."] * 12), 1)
-    garbage = _Candidate("pdfplumber", "\n".join(["1", "2", "3", "9", "8", "42", "239"] * 5), 1)
+    garbage = _Candidate("pdfplumber", "\n".join(["1", "2", "3", "9", "8", "42", "512"] * 5), 1)
 
     assert _pick_best([prose, garbage]).method == "pypdfium2"
 
@@ -147,7 +145,7 @@ def test_pick_best_rejects_extraction_that_lost_word_boundaries() -> None:
     """Regressione sul caso reale piu' grave.
 
     Su questo CV pdfplumber recuperava una cifra in piu' ma restituiva
-    'macchinedatagliolaser' invece di 'macchine da taglio laser': 50 parole su
+    'macchineperilconfezionamento' invece di 'macchine per il confezionamento': 50 parole su
     187 sopra i 20 caratteri. Un testo cosi' e' inutilizzabile, e nessuna
     euristica basata sulla forma se ne accorge — righe lunghe, tante lettere,
     nessun frammento corto. Vince la leggibilita', anche perdendo una cifra.
@@ -159,7 +157,7 @@ def test_pick_best_rejects_extraction_that_lost_word_boundaries() -> None:
     )
     readable = _Candidate(
         "pypdfium2",
-        "macchine da taglio laser, distribuite su circa robot e macchine presso 1000 clienti.",
+        "macchine per il confezionamento, prodotti in circa esemplari presso oltre 90 clienti.",
         1,
     )
 
