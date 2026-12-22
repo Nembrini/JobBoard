@@ -28,7 +28,7 @@ from ..models import Job, Match
 from ..models.enums import MatchStatus, WorkMode
 from .criteria import MatchCriteria
 from .normalize import split_location
-from .places import in_zona, names_province, regioni_di
+from .places import in_zona, names_province, regioni_di, senza_non_luoghi
 from .text import normalize_company
 
 #: Stati che rappresentano una decisione già presa da Filippo. Rivalutarli
@@ -194,7 +194,8 @@ def _city_reject(job: Job, c: MatchCriteria, *, remoto: bool) -> Rejection | Non
     esplicita. Un comune vale per la sua provincia (``places.in_zona``); l'ibrido
     conta come la sede; un annuncio che dichiara solo il paese non dichiara una
     città, e uno che dichiara solo la regione passa se la regione contiene almeno
-    una provincia preferita.
+    una provincia preferita. "Da concordare" o "Sedi varie" non sono un luogo:
+    valgono come città non dichiarata (``places.senza_non_luoghi``).
 
     Il luogo si rilegge qui, dal testo della fonte, e non ci si fida della sola
     colonna ``city``: le righe salvate con le regole vecchie portano ancora
@@ -210,8 +211,9 @@ def _city_reject(job: Job, c: MatchCriteria, *, remoto: bool) -> Rejection | Non
     zona = ", ".join(c.provinces)
     # La colonna delle righe vecchie può contenere "Germany" o "Hybrid": la città
     # vera sta allora nel testo della fonte ("Germany - Munich").
-    città, regione, _ = split_location(job.city, job.country)
-    città = città or split_location(job.location_raw, job.country)[0]
+    luogo = senza_non_luoghi(job.location_raw)
+    città, regione, _ = split_location(senza_non_luoghi(job.city), job.country)
+    città = città or split_location(luogo, job.country)[0]
     if città:
         return Rejection(job, "città", f"{città} non è in {zona} e l'annuncio non è remoto")
 
@@ -221,7 +223,7 @@ def _city_reject(job: Job, c: MatchCriteria, *, remoto: bool) -> Rejection | Non
 
     # Nessuna città: il silenzio della fonte non è un rifiuto. Una regione senza
     # nessuna provincia preferita invece è un'affermazione, e incompatibile.
-    regione = regione or split_location(job.location_raw, job.country)[1]
+    regione = regione or split_location(luogo, job.country)[1]
     if regione and job.country == "IT" and regione not in regioni_di(c.provinces):
         return Rejection(job, "città", f"{regione} non comprende {zona}")
     return None

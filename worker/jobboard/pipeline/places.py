@@ -28,6 +28,41 @@ _REGIONI = {
     "valle d'aosta": "Valle d'Aosta", "veneto": "Veneto",
 }  # fmt: skip
 
+#: Parole con cui un annuncio dice che la sede non c'è ancora, o che non è una sola.
+#: Parole e non frasi: "Sedi varie" e "Varie sedi" sono la stessa cosa. I comuni
+#: ISTAT non bastano a distinguerle, perché nemmeno "Berlin" o "Mestre" lo sono.
+_RIEMPITIVI = frozenset(
+    {
+        "da", "di", "in", "su", "il", "la", "presso", "concordare", "concordarsi", "definire",
+        "definirsi", "destinare", "stabilire", "sede", "sedi", "varie", "varia", "diverse", "piu",
+        "multiple", "multisede", "various", "several", "location", "locations", "tutta", "tutto",
+        "italia", "italy", "territorio", "nazionale", "nord", "centro", "sud", "cliente",
+        "clienti", "smart", "working", "remoto", "remote", "ibrido", "hybrid", "n", "d", "nd",
+    }
+)  # fmt: skip
+_SEPARATORI = re.compile(r"[,;/|]|\s[-\u2013\u2014]\s")
+
+
+def _riempitivo(pezzo: str) -> bool:
+    parole = normalize_key(re.sub(r"\([^)]*\)", " ", pezzo)).split()
+    return bool(parole) and _RIEMPITIVI.issuperset(parole)
+
+
+def senza_non_luoghi(testo: str | None) -> str | None:
+    """Il testo del luogo senza i pezzi che non nominano un posto ("Da concordare").
+
+    ``None`` se non resta niente: la città non è dichiarata. Un testo senza pezzi
+    del genere torna identico.
+    """
+    if testo is None:
+        return None
+    pezzi = _SEPARATORI.split(testo)
+    veri = [p for p in pezzi if not _riempitivo(p)]
+    if len(veri) == len(pezzi):
+        return testo
+    return ", ".join(p.strip() for p in veri if p.strip()) or None
+
+
 #: Come altre lingue scrivono le città italiane più frequenti negli annunci.
 _ALIAS = {
     "milan": "milano", "mailand": "milano", "rome": "roma", "rom": "roma",

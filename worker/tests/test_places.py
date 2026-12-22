@@ -7,7 +7,7 @@ import datetime as dt
 import pytest
 
 from jobboard.models.enums import WorkMode
-from jobboard.pipeline import dedup
+from jobboard.pipeline import dedup, places
 from jobboard.pipeline import normalize as norm
 from jobboard.pipeline.criteria import MatchCriteria
 from jobboard.pipeline.dedup import Known
@@ -395,3 +395,56 @@ def test_a_missing_city_is_not_the_same_city() -> None:
 def test_the_shown_site_is_in_any_preferred_province() -> None:
     gruppi = dedup.group(_sedi("Torino", "Vimercate", "Roma"), ("MI", "MB", "LC"))
     assert gruppi[0].canonical.city == "Vimercate"
+
+
+# --- luoghi che non sono luoghi ----------------------------------------------
+
+
+@pytest.mark.parametrize("paese", ["IT", None])
+@pytest.mark.parametrize(
+    "luogo",
+    [
+        "Da concordare",
+        "Sedi varie",
+        "Sede da definire",
+        "Più sedi",
+        "Su tutto il territorio nazionale",
+        "Presso il cliente",
+        "Sedi varie in tutta Italia",
+        "N/D",
+        "Varie sedi (Nord Italia)",
+    ],
+)
+def test_a_place_that_is_not_a_place_counts_as_not_declared(luogo: str, paese: str | None) -> None:
+    assert _passa(luogo, paese, ZONA)
+
+
+@pytest.mark.parametrize("paese", ["IT", None])
+@pytest.mark.parametrize(
+    "luogo",
+    [
+        "Barcellona",
+        "Barcelona",
+        "Berlin",
+        "Mestre",
+        "Da concordare, Torino",
+        "Sedi varie; Roma",
+        "Sede di Roma",
+        "Da concordare, Lazio",
+    ],
+)
+def test_a_real_place_beside_the_filler_is_still_rejected(luogo: str, paese: str | None) -> None:
+    if luogo.endswith("Lazio") and paese is None:
+        pytest.skip("una regione scarta solo gli annunci italiani")
+    assert not _passa(luogo, paese, ZONA)
+
+
+def test_the_rejection_names_the_real_city_not_the_filler() -> None:
+    job = make_job(location_raw="Da concordare, Torino", city="Da concordare", other_cities=[])
+    scarto = apply_filters([job], ZONA, today=job.first_seen_at).rejected[0]
+    assert scarto.detail.startswith("Torino ")
+
+
+def test_no_comune_is_mistaken_for_filler() -> None:
+    comuni, _ = places._tabelle()
+    assert not [c for c in comuni if places.senza_non_luoghi(c) != c]
