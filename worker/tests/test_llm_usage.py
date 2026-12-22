@@ -7,7 +7,10 @@ tolta la sessione.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
+
+import pytest
 
 from jobboard.ai.pricing import (
     PRICING_SETTING_KEY,
@@ -16,9 +19,11 @@ from jobboard.ai.pricing import (
     load_pricing,
     save_price,
 )
+from jobboard.cv.generate import GenerationError, generate
 from jobboard.models import LLMUsageLog, Setting
 from jobboard.models.enums import LlmUsagePurpose
 from jobboard.store.llm_usage import record_llm_usage
+from tests.test_cv_generate import ProviderFinto, annuncio, cv, profilo
 
 
 class _FakeSession:
@@ -89,6 +94,17 @@ def test_una_riga_puntuale_porta_il_reference_id() -> None:
     riga = sessione.added[0]
     assert riga.reference_id == 42
     assert riga.batch_id is None
+
+
+def test_un_cv_bocciato_porta_con_se_il_consumo_dei_tentativi(tmp_path: Path) -> None:
+    """Senza, chi cattura l'errore non ha niente da registrare: le chiamate sono
+    partite lo stesso, e sui costi non comparivano."""
+    provider = ProviderFinto(cv(summary="Backend developer with 99 years of experience."))
+
+    with pytest.raises(GenerationError) as errore:
+        generate(provider, profilo(), annuncio(), tmp_path / "cv.pdf", max_tentativi=3)
+
+    assert len(errore.value.usi) == provider.chiamate == 3
 
 
 # --- pricing --------------------------------------------------------------

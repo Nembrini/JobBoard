@@ -39,7 +39,15 @@ MAX_TENTATIVI = 3
 
 
 class GenerationError(RuntimeError):
-    """Il CV non e' stato prodotto. Il messaggio dice cosa non tornava."""
+    """Il CV non e' stato prodotto. Il messaggio dice cosa non tornava.
+
+    ``usi`` sono le chiamate gia' partite: chi cattura l'errore le registra, perche'
+    un CV bocciato costa quanto uno buono.
+    """
+
+    def __init__(self, messaggio: str, usi: list[LLMUsage] | None = None) -> None:
+        super().__init__(messaggio)
+        self.usi = usi or []
 
 
 @dataclass
@@ -172,7 +180,8 @@ def generate(
         dettaglio = "; ".join(str(v) for v in ultime[:5]) or "nessun output dal modello"
         raise GenerationError(
             f"il CV contiene ancora affermazioni non sostenute dal profilo dopo "
-            f"{max_tentativi} tentativi: {dettaglio}"
+            f"{max_tentativi} tentativi: {dettaglio}",
+            usi,
         )
 
     if riporta:

@@ -8,12 +8,16 @@ singola chiamata al modello.
 from __future__ import annotations
 
 import datetime as dt
+from typing import TYPE_CHECKING
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..models import LLMUsageLog
 from ..models.enums import LlmUsagePurpose
+
+if TYPE_CHECKING:
+    from ..ai.client import LLMUsage
 
 
 def record_llm_usage(
@@ -26,8 +30,8 @@ def record_llm_usage(
     output_tokens: int,
     reference_id: int | None = None,
     batch_id: str | None = None,
-) -> None:
-    """Registra un aggregato di consumo.
+) -> LLMUsageLog | None:
+    """Registra un aggregato di consumo. Ritorna la riga, per chi la deve aggiornare.
 
     Non scrive nulla se ``calls`` è zero: un ``run_pipeline`` su un profilo non
     ancora confermato, o un controllo email senza candidature in attesa,
@@ -36,17 +40,30 @@ def record_llm_usage(
     già da sola.
     """
     if calls <= 0:
-        return
-    session.add(
-        LLMUsageLog(
-            purpose=purpose,
-            model=model,
-            calls=calls,
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            reference_id=reference_id,
-            batch_id=batch_id,
-        )
+        return None
+    riga = LLMUsageLog(
+        purpose=purpose,
+        model=model,
+        calls=calls,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        reference_id=reference_id,
+        batch_id=batch_id,
+    )
+    session.add(riga)
+    return riga
+
+
+def record_cv_usage(session: Session, *, match_id: int, model: str, usi: list[LLMUsage]) -> None:
+    """Il consumo di una generazione CV, riuscita o bocciata, da dashboard o da terminale."""
+    record_llm_usage(
+        session,
+        purpose=LlmUsagePurpose.CV_TAILOR,
+        model=model,
+        calls=len(usi),
+        input_tokens=sum(u.input_tokens for u in usi),
+        output_tokens=sum(u.output_tokens for u in usi),
+        reference_id=match_id,
     )
 
 
@@ -67,4 +84,4 @@ def usage_since(session: Session, since: dt.datetime) -> list[LLMUsageLog]:
     )
 
 
-__all__ = ["record_llm_usage", "usage_since"]
+__all__ = ["record_cv_usage", "record_llm_usage", "usage_since"]

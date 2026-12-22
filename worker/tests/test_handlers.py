@@ -16,11 +16,14 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import typer
 from pydantic import SecretStr
 
 from jobboard import handlers
 from jobboard.ai.client import LLMError, LLMResult, LLMTemporaryError, LLMUsage
+from jobboard.commands import cv as cv_cmd
 from jobboard.config import Settings
+from jobboard.cv.generate import GenerationError
 from jobboard.models import (
     Application,
     ApplicationEvent,
@@ -555,6 +558,26 @@ def test_le_credenziali_mancanti_sono_un_mailerror() -> None:
         mailer.send_html_email(vuote, to_addr="io@x.it", subject="s", html="h", text="t")
 
 
+def test_il_consumo_del_matching_non_si_registra_due_volte(
+    run: Callable[..., dict[str, Any]],
+    banca: _Banca,
+    casella: _Casella,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Lo scrive gia' ``run_matching``, insieme ai punteggi: qui passa solo il batch."""
+    chiesto: dict[str, Any] = {}
+
+    def valutato(*args: Any, **kwargs: Any) -> MatchReport:
+        chiesto.update(kwargs)
+        return MatchReport(criteria=MatchCriteria(), llm_calls=3, input_tokens=9)
+
+    monkeypatch.setattr("jobboard.pipeline.match.run_matching", valutato)
+    monkeypatch.setattr("jobboard.notify.digest.send_digest", lambda *a: None)
+    run()
+    assert chiesto["batch_id"] == "b"
+    assert [r for r in banca.aggiunte if isinstance(r, LLMUsageLog)] == []
+
+
 # --- generate_cv: rigenerare dopo l'approvazione o l'invio ----------------------------------
 
 
@@ -566,11 +589,14 @@ class _Officina:
         self.tecnologie: list[str] | None = None
         self.caricati: list[str] = []
         self.durante: Callable[[], None] = lambda: None
+        self.errore: Exception | None = None
 
     def generate(self, *args: Any, **kwargs: Any) -> Any:
         self.generati += 1
         self.tecnologie = kwargs.get("tecnologie_annuncio")
         self.durante()
+        if self.errore:
+            raise self.errore
         return SimpleNamespace(
             pdf=b"",
             cv=SimpleNamespace(model_dump=dict, top_keywords=[]),
@@ -578,6 +604,7 @@ class _Officina:
             fit=SimpleNamespace(compressioni=0, densita=SimpleNamespace(punto=10)),
             pagine=1,
             tentativi=1,
+            usi=[LLMUsage("finto", 10, 5)],
             llm_calls=1,
             input_tokens=10,
             output_tokens=5,
@@ -666,6 +693,97 @@ def test_il_validatore_riceve_le_tecnologie_dell_annuncio(
     banca.coppie[0][1].requirements = JobRequirements(tech_stack=["Kubernetes"])
     _rigenera()
     assert officina.tecnologie == ["Kubernetes"]
+
+
+def _consumo(banca: _Banca) -> list[tuple[int | None, int, int, int]]:
+    righe = [r for r in banca.aggiunte if isinstance(r, LLMUsageLog)]
+    return [(r.reference_id, r.calls, r.input_tokens, r.output_tokens) for r in righe]
+
+
+def _bocciato() -> GenerationError:
+    return GenerationError("inventato", [LLMUsage("finto", 10, 5), LLMUsage("finto", 20, 5)])
+
+
+def test_un_cv_bocciato_dal_validatore_registra_il_consumo(
+    banca: _Banca, officina: _Officina
+) -> None:
+    banca.candidatura(1, status=_STATO.DRAFT, submitted_at=None)
+    officina.errore = _bocciato()
+    with pytest.raises(TaskError, match="inventato") as errore:
+        _rigenera()
+    assert errore.value.definitivo
+    assert _consumo(banca) == [(11, 2, 30, 10)]
+
+
+# --- jb cv generate ---------------------------------------------------------------
+
+
+@pytest.fixture
+def comando(
+    monkeypatch: pytest.MonkeyPatch, banca: _Banca, officina: _Officina
+) -> Callable[..., None]:
+    profilo = SimpleNamespace(contact=SimpleNamespace(full_name="A B"), experiences=[])
+    monkeypatch.setattr(cv_cmd, "session_scope", handlers.session_scope)
+    monkeypatch.setattr(cv_cmd, "_render_esito", lambda *a: None)
+    monkeypatch.setattr(
+        "jobboard.store.load_profile", lambda s: SimpleNamespace(reviewed=True, profile=profilo)
+    )
+    monkeypatch.setattr("jobboard.store.load_applicant_info", lambda s: None)
+    monkeypatch.setattr("jobboard.store.objects.upload", officina.upload)
+
+    def esegui(*, upload_pdf: bool) -> None:
+        cv_cmd.generate_command(11, upload_pdf=upload_pdf, out=None, lingua=None)
+
+    return esegui
+
+
+def test_jb_cv_generate_senza_upload_registra_il_consumo_e_lascia_la_candidatura(
+    banca: _Banca, officina: _Officina, comando: Callable[..., None]
+) -> None:
+    riga = banca.candidatura(1, status=_STATO.APPROVED, submitted_at=None)
+    comando(upload_pdf=False)
+    assert _consumo(banca) == [(11, 1, 10, 5)]
+    assert officina.caricati == []
+    assert riga.status is _STATO.APPROVED
+
+
+def test_jb_cv_generate_con_upload_rimette_il_cv_da_approvare(
+    banca: _Banca, officina: _Officina, comando: Callable[..., None]
+) -> None:
+    """Sostituiva il PDF nel bucket senza toccare la riga: l'approvazione restava
+    valida per un documento che nessuno aveva letto."""
+    riga = banca.candidatura(1, status=_STATO.APPROVED, submitted_at=None)
+    comando(upload_pdf=True)
+    assert officina.caricati == ["101/cv.pdf"]
+    assert riga.status is _STATO.CV_READY
+    assert riga.cv_storage_path == "101/cv.pdf"
+    assert riga.cv_language == "it"
+    assert len(banca.eventi(ApplicationEventType.CV_GENERATED)) == 1
+
+
+def test_jb_cv_generate_non_sovrascrive_il_pdf_spedito_durante_la_generazione(
+    banca: _Banca, officina: _Officina, comando: Callable[..., None]
+) -> None:
+    riga = banca.candidatura(1, status=_STATO.NEEDS_HUMAN, submitted_at=None)
+
+    def spedita() -> None:
+        riga.status = _STATO.SUBMITTED
+
+    officina.durante = spedita
+    with pytest.raises(typer.Exit):
+        comando(upload_pdf=True)
+    assert officina.caricati == []
+    assert _consumo(banca) == [(11, 1, 10, 5)]
+
+
+def test_jb_cv_generate_bocciato_registra_il_consumo(
+    banca: _Banca, officina: _Officina, comando: Callable[..., None]
+) -> None:
+    banca.candidatura(1, status=_STATO.DRAFT, submitted_at=None)
+    officina.errore = _bocciato()
+    with pytest.raises(typer.Exit):
+        comando(upload_pdf=False)
+    assert _consumo(banca) == [(11, 2, 30, 10)]
 
 
 # --- apply_to_job: lo stato segnato in dashboard mentre il form si prepara --------------------

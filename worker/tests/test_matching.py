@@ -37,8 +37,15 @@ from jobboard.ai.rubric import (
     weighted_total,
 )
 from jobboard.config import Settings
-from jobboard.models import Job, JobRequirements, Match
-from jobboard.models.enums import AtsType, ContractType, SalaryPeriod, Seniority, WorkMode
+from jobboard.models import Job, JobRequirements, LLMUsageLog, Match
+from jobboard.models.enums import (
+    AtsType,
+    ContractType,
+    LlmUsagePurpose,
+    SalaryPeriod,
+    Seniority,
+    WorkMode,
+)
 from jobboard.pipeline import criteria as criteria_mod
 from jobboard.pipeline import match as match_mod
 from jobboard.pipeline import rank as rank_mod
@@ -884,6 +891,8 @@ class _FakeDb(_FakeSession):
     def __init__(self) -> None:
         super().__init__()
         self.salvati: set[int] = set()
+        #: ``(calls, input_tokens, output_tokens)`` delle righe di consumo all'ultimo commit.
+        self.consumo: list[tuple[int, int, int]] = []
 
     def execute(self, stmt: Any) -> Any:
         entita = stmt.column_descriptions[0]["entity"]
@@ -901,6 +910,11 @@ class _FakeDb(_FakeSession):
     def commit(self) -> None:
         self.flush()
         self.salvati = {r.job_id for r in self._match() if r.score is not None}
+        self.consumo = self._consumo()
+
+    def _consumo(self) -> list[tuple[int, int, int]]:
+        righe = [r for r in self.added if isinstance(r, LLMUsageLog)]
+        return [(r.calls, r.input_tokens, r.output_tokens) for r in righe]
 
     def _match(self) -> list[Match]:
         return [r for r in self.added if isinstance(r, Match)]
@@ -1019,3 +1033,86 @@ def test_il_report_dice_quanti_annunci_il_tetto_ha_lasciato_fuori(
     )
     assert len(report.ranked) == annunci
     assert report.over_cap == fuori
+
+
+# --- il consumo dello stadio 2 --------------------------------------------------
+
+
+def _finge_imbuto(monkeypatch: pytest.MonkeyPatch, quanti: int) -> list[Ranked]:
+    """``run_matching`` senza database: ``quanti`` annunci che arrivano allo Stadio 2."""
+    classifica = _ranked(*range(1, quanti + 1))
+    jobs = [r.job for r in classifica]
+    for job in jobs:
+        job.posted_at = None  # la data dei dati finti li farebbe scartare per età
+    monkeypatch.setattr(match_mod, "MIN_SECONDS_BETWEEN_CALLS", 0.0)
+    monkeypatch.setattr(match_mod, "_load_reviewed_profile", lambda *_: (make_profile(), None))
+    monkeypatch.setattr(match_mod, "load_criteria", lambda *_, **__: MatchCriteria())
+    monkeypatch.setattr(match_mod.filters, "candidates", lambda *_, **__: jobs)
+    monkeypatch.setattr(match_mod, "ensure_embeddings", lambda *_: 0)
+    monkeypatch.setattr(match_mod, "rank", lambda *_: classifica)
+    monkeypatch.setattr(match_mod, "_budgeted_source_job_ids", lambda *_: set())
+    return classifica
+
+
+class _Contatore(LLMProvider):
+    """Risponde sempre la stessa valutazione, a 100 token dentro e 10 fuori."""
+
+    def __init__(self, fino_a: int = 1000) -> None:
+        super().__init__(Settings())
+        self.restano = fino_a
+
+    def generate_structured(self, prompt: str, schema: Any, **_: Any) -> Any:
+        if not self.restano:
+            raise ConnectionError("database sparito")  # non un LLMError: la run cade
+        self.restano -= 1
+        return LLMResult(_assessment(), LLMUsage("finto", 100, 10))
+
+    def generate_text(self, prompt: str, **_: Any) -> Any:
+        raise NotImplementedError
+
+    def generate_json(self, prompt: str, schema: Any, **_: Any) -> Any:
+        raise NotImplementedError
+
+
+def _run(db: _FakeDb, provider: LLMProvider, *, dry_run: bool = False) -> MatchReport:
+    return match_mod.run_matching(
+        db,  # type: ignore[arg-type]
+        dry_run=dry_run,
+        settings=Settings(),
+        provider=provider,
+        embedder=object(),  # type: ignore[arg-type]
+        batch_id="batch-1",
+    )
+
+
+def test_una_run_registra_il_consumo_in_una_riga_sola(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``jb match --commit`` non lo registrava: stava nel gestore della dashboard. La
+    riga e' una anche con i salvataggi intermedi, e non conta due volte niente."""
+    _finge_imbuto(monkeypatch, 25)
+    db = _FakeDb()
+    _run(db, _Contatore())
+    db.commit()
+    assert db.consumo == [(25, 2500, 250)]
+    riga = next(r for r in db.added if isinstance(r, LLMUsageLog))
+    assert riga.purpose is LlmUsagePurpose.MATCH_SCORING
+    assert riga.model == Settings().model_scoring
+    assert riga.batch_id == "batch-1"
+
+
+def test_una_run_caduta_a_meta_tiene_il_consumo_dei_punteggi_salvati(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _finge_imbuto(monkeypatch, 30)
+    db = _FakeDb()
+    with pytest.raises(ConnectionError):
+        _run(db, _Contatore(fino_a=23))
+    assert len(db.salvati) == 20
+    assert db.consumo == [(20, 2000, 200)]
+
+
+def test_in_dry_run_il_consumo_non_si_scrive(monkeypatch: pytest.MonkeyPatch) -> None:
+    _finge_imbuto(monkeypatch, 12)
+    db = _FakeDb()
+    report = _run(db, _Contatore(), dry_run=True)
+    assert report.llm_calls == 12
+    assert db.added == []

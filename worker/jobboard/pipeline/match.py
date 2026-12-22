@@ -26,9 +26,10 @@ from ..ai.client import LLMError, LLMProvider, get_provider
 from ..ai.embeddings import Embedder, Vector, get_embedder
 from ..ai.rubric import JobAssessment, assess, weighted_total
 from ..config import Settings, get_settings
-from ..models import Job, JobRequirements, JobSourceLink, Match, Source
-from ..models.enums import MatchStatus
+from ..models import Job, JobRequirements, JobSourceLink, LLMUsageLog, Match, Source
+from ..models.enums import LlmUsagePurpose, MatchStatus
 from ..schemas import MasterProfile
+from ..store.llm_usage import record_llm_usage
 from . import filters
 from .criteria import MatchCriteria, load_criteria
 from .filters import FilterResult, Rejection
@@ -98,6 +99,11 @@ class MatchReport:
     #: ``job_id -> match.id`` dei valutati gia' scritti. Serve ai link del digest:
     #: ``/annuncio/[id]`` vuole l'id del match, non quello dell'annuncio.
     match_ids: dict[int, int] = field(default_factory=dict)
+    #: La raccolta a cui legare il consumo, quando la run segue un ``ingest``.
+    batch_id: str | None = None
+    #: La riga di consumo di questa run: la crea il primo salvataggio e i successivi la
+    #: aggiornano, cosi' resta una sola.
+    usage_log: LLMUsageLog | None = None
 
     @property
     def examined(self) -> int:
@@ -133,12 +139,13 @@ def run_matching(
     provider: LLMProvider | None = None,
     embedder: Embedder | None = None,
     progress: Progress | None = None,
+    batch_id: str | None = None,
 ) -> MatchReport:
     """Esegue l'imbuto completo e salva i risultati."""
     settings = settings or get_settings()
     profilo, vettore = _load_reviewed_profile(session, embedder, settings)
     criteri = load_criteria(session, profile=profilo)
-    report = MatchReport(criteria=criteri, dry_run=dry_run)
+    report = MatchReport(criteria=criteri, dry_run=dry_run, batch_id=batch_id)
 
     for avviso in criteri.inactive:
         log.warning("filtro inattivo — %s", avviso)
@@ -174,6 +181,7 @@ def run_matching(
     avanza(progress, 90, "salvataggio")
     if not dry_run:
         report.persisted = persist(session, report)
+        _record_usage(session, report, settings.model_scoring)
 
     avanza(progress, 100, "fatto")
     return report
@@ -284,7 +292,34 @@ def _run_stage2(
         )
         if session is not None and len(report.scored) % SAVE_EVERY == 0:
             _persist_scored(session, report)
+            _record_usage(session, report, modello)
             session.commit()
+
+
+def _record_usage(session: Session, report: MatchReport, modello: str) -> None:
+    """Il consumo si salva insieme ai punteggi che ha pagato, non a run finita.
+
+    Stava nel gestore della dashboard: ``jb match --commit`` non lo registrava, e una
+    run caduta a meta' teneva i punteggi ma non quanto erano costati. La riga porta i
+    totali, non la differenza: riscriverla non conta niente due volte.
+
+    ponytail: dopo l'ultimo salvataggio restano fuori al piu' ``SAVE_EVERY - 1``
+    chiamate, le stesse di cui si perdono i punteggi.
+    """
+    if report.usage_log is None:
+        report.usage_log = record_llm_usage(
+            session,
+            purpose=LlmUsagePurpose.MATCH_SCORING,
+            model=modello,
+            calls=report.llm_calls,
+            input_tokens=report.input_tokens,
+            output_tokens=report.output_tokens,
+            batch_id=report.batch_id,
+        )
+        return
+    report.usage_log.calls = report.llm_calls
+    report.usage_log.input_tokens = report.input_tokens
+    report.usage_log.output_tokens = report.output_tokens
 
 
 def _load_reviewed_profile(
