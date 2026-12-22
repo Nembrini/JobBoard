@@ -214,6 +214,9 @@ def _carriera(*periodi: tuple[str, str | None]) -> MasterProfile:
     )
 
 
+#: La prima esperienza di `_carriera`, senza bullet: qui si guarda il summary.
+SOLO_SUMMARY = [{"id": "lavoro-0", "bullets": []}]
+
 #: 16 mesi piu' 36, senza sovrapposizioni: quattro anni e quattro mesi.
 QUATTRO_ANNI = (("2020-09", "2021-12"), ("2022-01", "2024-12"))
 
@@ -245,33 +248,33 @@ QUATTRO_ANNI = (("2020-09", "2021-12"), ("2022-01", "2024-12"))
     ],
 )
 def test_gli_anni_di_esperienza_si_calcolano_dai_periodi(testo: str, passa: bool) -> None:
-    violazioni = validate(cv(summary=testo, experience=[]), _carriera(*QUATTRO_ANNI))
+    violazioni = validate(cv(summary=testo, experience=SOLO_SUMMARY), _carriera(*QUATTRO_ANNI))
     assert [v.regola for v in violazioni] == ([] if passa else ["cifra-inventata"])
 
 
 def test_quasi_cinque_anni_vale_a_ridosso_dei_cinque() -> None:
     quasi = _carriera(("2020-01", "2024-10"))
-    assert validate(cv(summary="Developer, almost 5 years.", experience=[]), quasi) == []
-    assert validate(cv(summary="Developer, 5 years.", experience=[]), quasi) != []
+    assert validate(cv(summary="Developer, almost 5 years.", experience=SOLO_SUMMARY), quasi) == []
+    assert validate(cv(summary="Developer, 5 years.", experience=SOLO_SUMMARY), quasi) != []
 
 
 def test_due_esperienze_sovrapposte_non_si_sommano() -> None:
     doppia = _carriera(("2020-01", "2022-12"), ("2020-01", "2022-12"))
-    assert validate(cv(summary="Developer, 3 years.", experience=[]), doppia) == []
-    assert validate(cv(summary="Developer, 6 years.", experience=[]), doppia) != []
+    assert validate(cv(summary="Developer, 3 years.", experience=SOLO_SUMMARY), doppia) == []
+    assert validate(cv(summary="Developer, 6 years.", experience=SOLO_SUMMARY), doppia) != []
 
 
 def test_un_esperienza_in_corso_arriva_a_oggi() -> None:
     oggi = date.today()
     in_corso = _carriera((f"{oggi.year - 8}-{oggi.month:02d}", None))
-    assert validate(cv(summary="Developer, 8 years.", experience=[]), in_corso) == []
-    assert validate(cv(summary="Developer, 9 years.", experience=[]), in_corso) != []
+    assert validate(cv(summary="Developer, 8 years.", experience=SOLO_SUMMARY), in_corso) == []
+    assert validate(cv(summary="Developer, 9 years.", experience=SOLO_SUMMARY), in_corso) != []
 
 
 def test_la_violazione_sugli_anni_dice_quanti_ne_risultano() -> None:
     """Senza, il modello al tentativo dopo prova un altro numero a caso."""
     violazioni = validate(
-        cv(summary="Developer, 9 years.", experience=[]), _carriera(*QUATTRO_ANNI)
+        cv(summary="Developer, 9 years.", experience=SOLO_SUMMARY), _carriera(*QUATTRO_ANNI)
     )
     assert "9 years" in violazioni[0].dettaglio
     assert "4" in violazioni[0].dettaglio
@@ -418,7 +421,7 @@ def test_generate_passa_le_tecnologie_al_validatore(tmp_path: Path) -> None:
 
 def test_una_compressione_che_inventa_una_tecnologia_viene_scartata(tmp_path: Path) -> None:
     """La compressione e' una generazione: senza questo, l'invenzione arriva nel PDF."""
-    corta = cv(summary="Backend developer, Kubernetes expert.", experience=[])
+    corta = cv(summary="Backend developer, Kubernetes expert.")
     risultato = generate(
         ProviderFinto(_cv_lunghissimo(), corta),
         profilo(),
@@ -449,3 +452,33 @@ def test_il_loop_di_fit_rivalida_con_le_tecnologie_dell_annuncio(tmp_path: Path)
 
     assert report.cv == _cv_lunghissimo()
     assert [v.regola for v in report.compressioni_scartate[0]] == ["tecnologia-non-dichiarata"]
+
+
+# --- un CV senza esperienze ----------------------------------------------------
+
+
+def test_un_cv_che_perde_tutte_le_esperienze_e_una_violazione() -> None:
+    """Nessuna frase falsa, ma una carriera intera che sparisce dal documento."""
+    violazioni = validate(cv(experience=[]), profilo())
+
+    assert [v.regola for v in violazioni] == ["esperienze-mancanti"]
+    assert "acme-be" in violazioni[0].dettaglio, "il modello deve sapere cosa rimettere"
+
+
+def test_un_profilo_senza_esperienze_resta_valido() -> None:
+    senza = _profilo(experiences=[])
+    assert validate(cv(summary="Backend developer.", experience=[]), senza) == []
+
+
+def test_una_compressione_che_toglie_tutte_le_esperienze_viene_scartata(tmp_path: Path) -> None:
+    report = fit_to_one_page(
+        ProviderFinto(cv(experience=[])),
+        _cv_lunghissimo(),
+        profilo(),
+        annuncio(),
+        tmp_path / "cv.pdf",
+        lingua="en",
+    )
+
+    assert report.cv == _cv_lunghissimo()
+    assert [v.regola for v in report.compressioni_scartate[0]] == ["esperienze-mancanti"]

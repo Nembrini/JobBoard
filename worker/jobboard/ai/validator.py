@@ -6,7 +6,7 @@ differenza fra un sistema che genera CV e uno di cui ci si puo' fidare abbastanz
 da spedirli: senza, ogni documento andrebbe riletto riga per riga contro
 l'originale, che e' esattamente il lavoro che il sistema doveva togliere.
 
-**Cinque regole, tutte deterministiche.**
+**Sei regole, tutte deterministiche.**
 
 1. *Ogni frase ha una fonte.* Ogni bullet dichiara il ``source_id`` del bullet del
    profilo da cui viene, e quell'id deve esistere e appartenere all'esperienza
@@ -31,6 +31,8 @@ l'originale, che e' esattamente il lavoro che il sistema doveva togliere.
 5. *Le tecnologie dell'annuncio non si prendono in prestito.* Una tecnologia che
    l'annuncio chiede e il profilo non cita non puo' comparire in nessun testo del
    CV, qualunque fonte dichiari.
+6. *La carriera non sparisce.* Se il profilo ha esperienze, il CV ne porta almeno
+   una: un documento senza e' formalmente vero e non si puo' spedire.
 
 **Un id e' un'affermazione, non una prova.** Il modello puo' scrivere qualunque
 cosa e attribuirla a ``acme-be-1``: e' per questo che la regola 2 guarda il
@@ -77,6 +79,24 @@ class Violazione:
 
     def __str__(self) -> str:
         return f"{self.dove}: {self.dettaglio}"
+
+
+# --- regola 6: la carriera non sparisce ---------------------------------------
+
+
+def _verifica_presenza(cv: TailoredCV, profile: MasterProfile) -> list[Violazione]:
+    # Vale per la prima generazione come per una compressione: lo schema lascia
+    # `experience` vuoto per difetto, e tagliare tutto "accorcia" benissimo.
+    if cv.experience or not profile.experiences:
+        return []
+    ids = ", ".join(e.id for e in profile.experiences)
+    return [
+        Violazione(
+            "esperienze-mancanti",
+            "experience",
+            f"il CV non riporta nessuna esperienza; nel profilo ci sono: {ids}",
+        )
+    ]
 
 
 # --- regola 1: ogni frase ha una fonte ----------------------------------------
@@ -1173,6 +1193,7 @@ def validate(
     Vuoto, la regola 5 non ha niente da cercare e tace.
     """
     violazioni = [
+        *_verifica_presenza(cv, profile),
         *_verifica_provenienza(cv, profile),
         *_verifica_cifre(cv, profile, applicant_info),
         *_verifica_competenze(cv, profile),
