@@ -304,7 +304,9 @@ def test_seniority_from_title(titolo: str, atteso: Seniority) -> None:
         ("Sviluppatore junior o senior", Seniority.UNKNOWN),
         ("Java Developer (Junior - Mid - Senior)", Seniority.UNKNOWN),
         ("Mid/Senior Backend Developer", Seniority.UNKNOWN),
-        ("Stage / Junior Developer", Seniority.UNKNOWN),
+        ("Stage / Senior Developer", Seniority.UNKNOWN),
+        ("Stage, Junior o Senior Developer", Seniority.UNKNOWN),
+        ("Senior Engineer, early stage startup", Seniority.UNKNOWN),
         ("Junior Project Manager", Seniority.UNKNOWN),
         ("Senior/Lead Developer", Seniority.UNKNOWN),
         ("Senior or Tech Lead", Seniority.UNKNOWN),
@@ -312,6 +314,11 @@ def test_seniority_from_title(titolo: str, atteso: Seniority) -> None:
         ("Senior Tech Lead", Seniority.LEAD),
         ("Mid-Senior Developer", Seniority.SENIOR),
         ("Sr. Expert Developer", Seniority.SENIOR),
+        # Uno stage e' uno stage: "junior" lo descrive, non e' l'alternativa.
+        ("Junior Internship", Seniority.INTERN),
+        ("Stage/Junior Developer", Seniority.INTERN),
+        ("Tirocinio - Junior Java Developer", Seniority.INTERN),
+        ("Stage - Junior Project Manager", Seniority.INTERN),
     ],
 )
 def test_un_titolo_con_piu_livelli_non_scarta(titolo: str, atteso: Seniority) -> None:
