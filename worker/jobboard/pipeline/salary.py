@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from itertools import pairwise
 
 from ..models.enums import SalaryPeriod
 
@@ -48,13 +49,38 @@ _CODES = re.compile(r"\b(EUR|USD|GBP|CHF|PLN|SEK|NOK|DKK|CZK|CAD|AUD)\b", re.I)
 #: Un numero con separatori e opzionale suffisso k: "30.000", "1,234.56", "211.4K".
 _NUMBER = re.compile(r"\d[\d.,]*\s*[kK]?")
 
+#: Le migliaia separate da uno spazio, anche non separabile, o da un apostrofo alla
+#: svizzera: "30 000", "120'000".
+_SPACED_THOUSANDS = re.compile(
+    r"(?<![\d.,])\d{1,3}(?:[ \u00a0\u202f\u2009'\u2019]\d{3})+(?![\dkK])"
+)
+
+#: Quello che sta fra i due estremi di una forbice, con o senza valuta.
+_CURRENCY_MARK = r"(?:[€$£₣]|EUR|USD|GBP|CHF)?"
+_RANGE_GAP = re.compile(
+    rf"\s*{_CURRENCY_MARK}\s*(?:[-–—]|to|a|and|e)\s*{_CURRENCY_MARK}\s*",  # noqa: RUF001
+    re.IGNORECASE,
+)
+
 _PERIOD_SOURCES: tuple[tuple[SalaryPeriod, str], ...] = (
-    (SalaryPeriod.HOURLY, r"/\s*(?:h|hr|ora|hour)\b|\bhourly\b|\bper hour\b|\ball.ora\b"),
-    (SalaryPeriod.DAILY, r"/\s*(?:d|day|giorno)\b|\bal giorno\b|\bper day\b|\bdaily\b"),
-    (SalaryPeriod.MONTHLY, r"/\s*(?:m|mese|month)\b|\bal mese\b|\bper month\b|\bmensil"),
+    (
+        SalaryPeriod.HOURLY,
+        r"/\s*(?:h|hr|ora|hour)\b|\bhourly\b|\b(?:per|an) hour\b|\b(?:all|l).ora\b",
+    ),
+    (
+        SalaryPeriod.DAILY,
+        r"/\s*(?:d|day|giorno)\b|\bal giorno\b|\ba giornata\b|\bgiornalier"
+        r"|\b(?:per|a) day\b|\bday rate\b|\bdaily\b",
+    ),
+    # "mensilità" non sta qui: "RAL 35k in 14 mensilità" è una cifra annua.
+    (
+        SalaryPeriod.MONTHLY,
+        r"/\s*(?:m|mese|month)\b|\bal mese\b|\b(?:per|a) month\b|\bmensil(?:e|i|mente)\b",
+    ),
     (
         SalaryPeriod.YEARLY,
-        r"/\s*(?:y|yr|anno|year)\b|\bper year\b|\bannual|\bannuo\b|\ball.anno\b|\bRAL\b",
+        r"/\s*(?:y|yr|anno|year)\b|\b(?:per|a) year\b|\bper annum\b|\bannual|\bannuo\b"
+        r"|\ball.anno\b|\bRAL\b",
     ),
 )
 
@@ -75,6 +101,9 @@ _MIN_PLAUSIBLE_YEARLY = 10_000
 _MIN_STATED_YEARLY = 3_600
 #: Sopra questa cifra un importo orario sarebbe implausibile.
 _MAX_PLAUSIBLE_HOURLY = 500
+#: Le colonne sono ``Integer``: oltre, Postgres rifiuta l'INSERT e con lui l'intera
+#: raccolta. Ci si arriva con un numero di telefono letto come retribuzione.
+_MAX_INTEGER = 2**31 - 1
 
 
 @dataclass(frozen=True)
@@ -113,27 +142,41 @@ def from_structured(
     return _build(minimum, maximum, valuta, periodo)
 
 
-def parse(text: str | None, *, default_currency: str | None = None) -> Salary:
+def parse(
+    text: str | None,
+    *,
+    default_currency: str | None = None,
+    period: SalaryPeriod | None = None,
+) -> Salary:
     """Estrae la retribuzione da testo libero.
 
     Restituisce :data:`NOT_STATED` quando non trova cifre credibili — che è il
     caso più frequente: la maggior parte degli annunci italiani non dichiara
     nulla, e "competitive salary" non è una dichiarazione.
+
+    ``period`` è quello dichiarato dalla fonte a parte: vale quando il testo non
+    dice la sua unità.
     """
     if not text or not text.strip():
         return NOT_STATED
 
-    numeri = _numbers(text)
+    text = _SPACED_THOUSANDS.sub(lambda m: re.sub(r"\D", "", m.group()), text)
+    mensilita = _MENSILITA.search(text)
+    # Il numero delle mensilità non è un importo.
+    numeri = _numbers(_MENSILITA.sub(" ", text))
     if not numeri:
         return NOT_STATED
 
     valuta = _currency(text) or (default_currency or "").upper() or None
-    periodo = _period(text) or _infer_period(numeri[0])
+    periodo = _period(text) or period
+    if periodo is None and mensilita and numeri[0] < _MIN_PLAUSIBLE_YEARLY:
+        periodo = SalaryPeriod.MONTHLY
+    periodo = periodo or _infer_period(numeri[0])
 
     minimo = numeri[0]
     massimo = numeri[1] if len(numeri) > 1 and numeri[1] >= numeri[0] else None
 
-    if periodo is SalaryPeriod.MONTHLY and (mensilita := _MENSILITA.search(text)):
+    if periodo is SalaryPeriod.MONTHLY and mensilita:
         # Non è una conversione ma un dato dichiarato: "1.800 € x 14 mensilità"
         # vale 25.200 all'anno, non 21.600.
         return _build(minimo, massimo, valuta, periodo, months_per_year=int(mensilita.group(1)))
@@ -157,8 +200,16 @@ def _build(
         return NOT_STATED
 
     rate = _EUR_RATES.get((currency or "").upper())
+    # Un "orario" grande quanto una RAL è una cifra annua con l'unità sbagliata.
+    if period is SalaryPeriod.HOURLY and any(
+        importo >= _MIN_PLAUSIBLE_YEARLY for importo in (minimum, maximum) if importo
+    ):
+        return NOT_STATED
+
     eur_min = _to_eur_year(minimum, period, rate, months_per_year)
     eur_max = _to_eur_year(maximum, period, rate, months_per_year)
+    if any(n > _MAX_INTEGER for n in (minimum, maximum, eur_min, eur_max) if n):
+        return NOT_STATED
     return Salary(
         is_stated=True,
         min=int(minimum) if minimum else None,
@@ -191,11 +242,18 @@ def _to_eur_year(
 
 
 def _numbers(text: str) -> list[float]:
-    valori = []
-    for match in _NUMBER.finditer(text):
-        numero = _to_number(match.group())
-        if numero is not None and numero > 0:
-            valori.append(numero)
+    trovati = [(m, n) for m in _NUMBER.finditer(text) if (n := _to_number(m.group()))]
+    valori = [n for _, n in trovati]
+    # "30-35k": il "k" scritto una volta sola vale per entrambi gli estremi. Solo
+    # se è davvero una forbice, e se moltiplicare non inverte l'ordine ("800-1k").
+    for i, ((primo, a), (secondo, b)) in enumerate(pairwise(trovati)):
+        if (
+            secondo.group().lower().endswith("k")
+            and not primo.group().lower().endswith("k")
+            and a * 1000 <= b
+            and _RANGE_GAP.fullmatch(text, primo.end(), secondo.start())
+        ):
+            valori[i] = a * 1000
     return valori
 
 

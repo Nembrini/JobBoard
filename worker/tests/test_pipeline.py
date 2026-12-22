@@ -8,10 +8,12 @@ documenta cosa ciascuna API restituisce davvero.
 from __future__ import annotations
 
 import datetime as dt
+from dataclasses import fields
 from pathlib import Path
 
 import pytest
 
+from jobboard.models import Job, JobSourceLink
 from jobboard.models.enums import AtsType, ContractType, SalaryPeriod, Seniority, WorkMode
 from jobboard.pipeline import dedup
 from jobboard.pipeline import normalize as norm
@@ -298,6 +300,64 @@ def test_salary_from_free_text(
     assert (risultato.min, risultato.max) == (minimo, massimo)
     assert risultato.currency == valuta
     assert risultato.period is periodo
+
+
+@pytest.mark.parametrize(
+    ("testo", "minimo", "massimo", "valuta", "periodo"),
+    [
+        ("€30-35k", 30000, 35000, "EUR", SalaryPeriod.YEARLY),
+        ("$120-150k", 120000, 150000, "USD", SalaryPeriod.YEARLY),
+        ("€30k-€35k", 30000, 35000, "EUR", SalaryPeriod.YEARLY),
+        ("da 30 a 35k €", 30000, 35000, "EUR", SalaryPeriod.YEARLY),
+        ("30 000 €", 30000, None, "EUR", SalaryPeriod.YEARLY),
+        ("30\u00a0000 - 35\u202f000 €", 30000, 35000, "EUR", SalaryPeriod.YEARLY),
+        ("£300–£400 a day", 300, 400, "GBP", SalaryPeriod.DAILY),  # noqa: RUF001
+        ("RAL 30-35k", 30000, 35000, None, SalaryPeriod.YEARLY),
+        ("RAL 30.000 - 35.000 €", 30000, 35000, "EUR", SalaryPeriod.YEARLY),
+        ("$20 an hour", 20, None, "USD", SalaryPeriod.HOURLY),
+        ("CHF 120'000", 120000, None, "CHF", SalaryPeriod.YEARLY),
+        ("RAL 35k in 14 mensilità", 35000, None, None, SalaryPeriod.YEARLY),
+        ("14 mensilità, RAL 35k €", 35000, None, "EUR", SalaryPeriod.YEARLY),
+        ("1.800 € x 14 mensilità", 1800, None, "EUR", SalaryPeriod.MONTHLY),
+        # Il "k" del secondo numero non riguarda il primo se non è una forbice.
+        ("€800-1k al mese", 800, 1000, "EUR", SalaryPeriod.MONTHLY),
+    ],
+)
+def test_forbici_migliaia_e_paghe_giornaliere(
+    testo: str,
+    minimo: int,
+    massimo: int | None,
+    valuta: str | None,
+    periodo: SalaryPeriod,
+) -> None:
+    risultato = sal.parse(testo)
+    assert (risultato.min, risultato.max) == (minimo, massimo)
+    assert risultato.currency == valuta
+    assert risultato.period is periodo
+
+
+@pytest.mark.parametrize(
+    "testo",
+    [
+        "€35.000 l'ora",  # nessuno guadagna 35.000 euro l'ora
+        "€30-35000 / hour",
+        "€3471234567",  # un numero di telefono: non entra nemmeno in un intero
+        "livello 4, RAL 35k €",  # non è una forbice: mai 4.000 - 35.000
+    ],
+)
+def test_un_importo_impossibile_resta_non_dichiarato(testo: str) -> None:
+    assert sal.parse(testo, default_currency="EUR") == sal.NOT_STATED
+
+
+def test_il_periodo_dichiarato_dalla_fonte_arriva_al_testo() -> None:
+    """ "350 - 450" da solo sembra una paga oraria: la fonte dice che è al giorno."""
+    risultato = _normalized(salary_text="£350 - £450", salary_period=SalaryPeriod.DAILY).salary
+    assert (risultato.min, risultato.period) == (350, SalaryPeriod.DAILY)
+
+
+def test_il_periodo_scritto_nel_testo_vale_piu_di_quello_della_fonte() -> None:
+    risultato = _normalized(salary_text="$50 an hour", salary_period=SalaryPeriod.YEARLY).salary
+    assert risultato.period is SalaryPeriod.HOURLY
 
 
 def test_thousands_separator_is_read_by_position_not_by_language() -> None:
@@ -587,3 +647,81 @@ def test_non_technical_titles_stay_unclassified() -> None:
     """Meglio nessuna famiglia che una sbagliata: la colonna deve dire il vero."""
     for titolo in ("Trimmer", "Assistant Manager", "Senior Game Producer"):
         assert norm.job_family(titolo) is None
+
+
+# --- lunghezze di colonna -----------------------------------------------------
+
+
+def _lungo(testo: str) -> str:
+    return testo * (5000 // len(testo))
+
+
+def _fuori_misura(annuncio: norm.NormalizedJob) -> list[str]:
+    """Le stringhe che Postgres rifiuterebbe, portandosi via l'intera raccolta."""
+    valori = {campo.name: getattr(annuncio, campo.name) for campo in fields(annuncio)}
+    valori["salary_currency"] = annuncio.salary.currency
+    for i, (citta, regione, paese) in enumerate(annuncio.other_places):
+        valori |= {f"city#{i}": citta, f"region#{i}": regione, f"country#{i}": paese}
+    colonne = dict(Job.__table__.columns) | {
+        "publisher": JobSourceLink.__table__.columns["publisher"]
+    }
+
+    fuori = []
+    for nome, valore in valori.items():
+        colonna = colonne.get(nome.partition("#")[0])
+        limite = getattr(colonna.type, "length", None) if colonna is not None else None
+        if limite and isinstance(valore, str) and len(valore) > limite:
+            fuori.append(f"{nome}: {len(valore)} > {limite}")
+    return fuori
+
+
+def test_nessuna_stringa_supera_la_sua_colonna() -> None:
+    """Un luogo o un titolo smisurato faceva fallire il salvataggio di tutti."""
+    annuncio = _normalized(
+        title=_lungo("Backend Developer "),
+        company=_lungo("Acme "),
+        location=f"{_lungo('Borgo ')}, {_lungo('Contea ')}; {_lungo('Villa ')}, Germany",
+        country="Italia",
+        url="https://example.com/" + "a" * 5000,
+        salary_min=40000,
+        salary_currency=_lungo("euro "),
+        ats_board_token="t" * 5000,
+        ats_job_id="j" * 5000,
+        publisher=_lungo("Portale "),
+    )
+    assert _fuori_misura(annuncio) == []
+    assert _fuori_misura(dedup.merge([annuncio, annuncio], ["MI"])) == []
+    assert len(annuncio.url) == 5020, "un link tagliato non si apre piu'"
+
+
+def test_una_chiave_troppo_lunga_non_fa_collidere_annunci_diversi() -> None:
+    """Oltre i 600 caratteri si passa a un hash: troncare unirebbe ruoli diversi."""
+    azienda, comune = "Acme " * 60, "Sviluppatore " * 29
+    a = norm.canonical_key(azienda, comune + "Java", "Milano")
+    b = norm.canonical_key(azienda, comune + "Python", "Milano")
+    altrove = norm.canonical_key(azienda, comune + "Java", "Roma " * 32)
+
+    assert a != b
+    assert max(len(a), len(b), len(altrove)) <= 600
+    # La dedup taglia la città dopo l'ultima barra: il resto deve restare uguale.
+    assert a.rpartition("|")[0] == altrove.rpartition("|")[0]
+
+
+# --- linguaggi fatti di punteggiatura -----------------------------------------
+
+
+def test_c_cpp_csharp_e_fsharp_restano_annunci_distinti() -> None:
+    """Con estratti brevi uno dei due spariva: stessa chiave "acme|c developer|milano"."""
+    annunci = [
+        _normalized(external_id=titolo, title=titolo, location="Milano")
+        for titolo in ("C Developer", "C++ Developer", "C# Developer", "F# Developer")
+    ]
+    assert len({a.canonical_key for a in annunci}) == 4
+    assert len(dedup.group(annunci)) == 4
+
+
+def test_la_grafia_del_linguaggio_non_cambia_la_chiave_delle_altre_parole() -> None:
+    assert norm.canonical_key("Acme", "Sviluppatore C#/.NET", None) == (
+        "acme|sviluppatore csharp net|"
+    )
+    assert norm.canonical_key("Acme", "Rif. ABC#12", None) == "acme|rif abc 12|"

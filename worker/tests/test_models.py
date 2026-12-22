@@ -8,7 +8,7 @@ sistema fa affidamento siano davvero espresse nello schema.
 from __future__ import annotations
 
 import pytest
-from sqlalchemy import CheckConstraint
+from sqlalchemy import CheckConstraint, Text
 from sqlalchemy import Enum as SAEnum
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.schema import CreateIndex, CreateTable
@@ -161,3 +161,11 @@ def test_ogni_default_dell_orm_ha_anche_un_default_sul_database() -> None:
         + " — aggiungere server_default=default_sql(...), altrimenti ogni INSERT "
         "che non passa dall'ORM fallisce sul NOT NULL"
     )
+
+
+@pytest.mark.parametrize(
+    ("tabella", "colonna"), [("job", "url"), ("job", "apply_url"), ("job_source_link", "url")]
+)
+def test_i_link_non_hanno_un_tetto_di_lunghezza(tabella: str, colonna: str) -> None:
+    """Un link non si taglia: uno di JSearch da 1141 caratteri annullava la raccolta."""
+    assert isinstance(Base.metadata.tables[tabella].c[colonna].type, Text)
