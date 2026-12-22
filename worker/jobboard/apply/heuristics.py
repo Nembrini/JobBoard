@@ -12,12 +12,29 @@ produce i :class:`DetectedField` sta in ``browser.py``.
 
 from __future__ import annotations
 
+import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Literal
 
 from .fields import FieldPlan
 
 FieldKind = Literal["text", "email", "tel", "textarea", "select", "checkbox", "radio", "file"]
+
+#: Dove una maiuscola apre una parola nuova: ``firstName``, ``uploadCV``.
+_CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+
+
+def _parole(testo: str) -> str:
+    """``testo`` ridotto a parole separate da uno spazio, senza accenti ne' simboli.
+
+    Il confronto si fa a parole intere e non per sottostringa: "ethnicity"
+    contiene "city", e "Milano" finiva nel campo dell'etnia.
+    """
+    senza_accenti = "".join(
+        c for c in unicodedata.normalize("NFKD", testo) if not unicodedata.combining(c)
+    )
+    return " ".join(re.sub(r"[\W_]+", " ", senza_accenti.casefold()).split())
 
 
 @dataclass(frozen=True)
@@ -39,9 +56,25 @@ class DetectedField:
     #: con due caselle "nome" mette la principale in cima e una demografica
     #: (EEO) piu' in basso.
     order: int = 0
+    #: Per radio e checkbox ``label`` e' il testo della singola opzione ("Yes"):
+    #: la domanda sta altrove, nella ``<legend>`` o nel blocco che le contiene.
+    question: str = ""
+    #: Il testo delle opzioni di una ``<select>``.
+    options: tuple[str, ...] = ()
 
     def haystack(self) -> str:
-        return " ".join((self.label, self.name, self.element_id)).lower()
+        return _pagliaio(self.label, self.name, self.element_id)
+
+
+def _pagliaio(*testi: str) -> str:
+    """I testi in parole, ognuno anche con il camelCase spezzato.
+
+    Tutte e due le forme perche' ``firstName`` va letto "first name", ma
+    ``LinkedIn`` deve restare anche "linkedin". Il separatore impedisce che una
+    parola chiave si componga a cavallo di due attributi diversi.
+    """
+    forme = [_parole(f) for t in testi for f in (t, _CAMEL.sub(" ", t))]
+    return " | ".join(f" {f} " for f in forme if f)
 
 
 @dataclass(frozen=True)
@@ -78,11 +111,42 @@ _KEYWORDS: dict[str, tuple[str, ...]] = {
         "retribuzione attesa",
     ),
     "how_did_you_hear": ("how did you hear", "referral source", "come ci hai conosciuto"),
-    "requires_sponsorship_now": ("require sponsorship", "need sponsorship", "sponsorship", "visto"),
-    "requires_sponsorship_future": ("sponsorship in the future", "futura sponsorizzazione"),
-    "willing_to_relocate": ("relocate", "relocation", "trasferirti", "trasferimento"),
-    "willing_to_travel": ("willing to travel", "disponibilità a viaggiare"),
 }
+
+#: Le domande si'/no, riconosciute dal tema **e** dal verso. Il tema da solo non
+#: basta: "can you work without sponsorship?" e "do you need relocation
+#: assistance?" parlano della stessa cosa con il significato rovesciato, e la
+#: risposta giusta alla domanda sbagliata dichiara il contrario del vero.
+_SPONSOR = ("sponsorship", "sponsor", "sponsorizzazione", "visto")
+_BISOGNO = (
+    *("require", "requires", "need", "needs"),
+    *("bisogno", "necessiti", "necessita", "richiedi", "richiede"),
+)
+_TRASFERIMENTO = (
+    *("relocate", "relocating", "relocation"),
+    *("trasferirti", "trasferirsi", "trasferirmi", "trasferimento"),
+)
+_VIAGGI = ("travel", "traveling", "travelling", "viaggiare", "trasferta", "trasferte")
+_DISPONIBILE = (
+    *("willing", "willingness", "open", "able", "ready", "happy"),
+    *("disposto", "disposta", "disponibile", "disponibilità"),
+)
+_AIUTO = (*_BISOGNO, "assistance", "support", "package", "assistenza", "supporto", "rimborso")
+_FUTURO = ("future", "futuro", "futura")
+_ADESSO = ("now", "currently", "ora", "adesso", "attualmente", "oggi")
+
+#: Parole che rovesciano una domanda, o ne aggiungono una seconda. Trovarne una
+#: non dice quale sia la risposta: dice che non la si puo' sapere da qui.
+_ROVESCIA = (
+    *("not", "non", "cannot", "can t", "don t", "won t", "aren t", "isn t", "unable", "unwilling"),
+    *("without", "senza", "unless", "except", "eligible"),
+    *("authorized", "authorised", "authorization", "autorizzato", "autorizzata"),
+)
+
+#: Le uniche opzioni che valgono come risposta certa: "Yes, but only in the EU"
+#: non e' un si'.
+_SI = frozenset({"yes", "y", "si", "true", "vero"})
+_NO = frozenset({"no", "n", "false", "falso"})
 
 #: Il campo file del curriculum, riconosciuto per parola chiave e non
 #: assegnato per posizione: un form ha quasi sempre anche un campo lettera di
@@ -100,12 +164,89 @@ def _score(field: DetectedField, keywords: tuple[str, ...]) -> int:
     lunga trovata, che e' quasi sempre la piu' specifica ("last name" batte
     "name" quando entrambe compaiono nell'attributo).
     """
-    pagliaio = field.haystack()
-    migliore = 0
-    for parola in keywords:
-        if parola in pagliaio:
-            migliore = max(migliore, len(parola))
-    return migliore
+    return _contiene(field.haystack(), keywords)
+
+
+def _contiene(pagliaio: str, keywords: tuple[str, ...]) -> int:
+    """La lunghezza della parola chiave piu' lunga presente nel pagliaio, o 0."""
+    normali = (_parole(k) for k in keywords)
+    return max((len(k) for k in normali if k and f" {k} " in pagliaio), default=0)
+
+
+def _chiavi_chieste(domanda: str) -> set[str]:
+    """A quali risposte si'/no corrisponde un "si'" a questa domanda.
+
+    Vuoto se la domanda non e' fra quelle note, o se il verso non e' certo.
+    """
+    testo = _pagliaio(domanda)
+    if _contiene(testo, _ROVESCIA):
+        return set()
+
+    chieste: set[str] = set()
+    if _contiene(testo, _SPONSOR) and _contiene(testo, _BISOGNO):
+        futuro = _contiene(testo, _FUTURO)
+        # "Will you require sponsorship?" non dice quando: vale per entrambe.
+        if not futuro or _contiene(testo, _ADESSO):
+            chieste.add("requires_sponsorship_now")
+        if futuro or _contiene(testo, ("will",)):
+            chieste.add("requires_sponsorship_future")
+    if _contiene(testo, _DISPONIBILE) and not _contiene(testo, _AIUTO):
+        if _contiene(testo, _TRASFERIMENTO):
+            chieste.add("willing_to_relocate")
+        if _contiene(testo, _VIAGGI):
+            chieste.add("willing_to_travel")
+    return chieste
+
+
+def _azioni_si_no(detected: list[DetectedField], booleans: dict[str, bool]) -> list[FillAction]:
+    """Le risposte si'/no di cui si e' certi. Nel dubbio il campo resta vuoto.
+
+    Un campo vuoto lo vede chi rivede il form; una risposta sbagliata no.
+    """
+
+    def risposta(domanda: str) -> tuple[set[str], bool] | None:
+        chieste = _chiavi_chieste(domanda)
+        # Una domanda puo' chiedere due cose insieme ("now or in the future"):
+        # si risponde solo se le risposte sono tutte note e tutte uguali.
+        valori = {booleans.get(chiave) for chiave in chieste}
+        valore = valori.pop() if len(valori) == 1 else None
+        return None if valore is None else (chieste, valore)
+
+    azioni: list[FillAction] = []
+    gruppi: dict[tuple[str, str, str], list[DetectedField]] = {}
+    for campo in detected:
+        if campo.kind == "select":
+            trovata = risposta(campo.label or campo.question or campo.name)
+            if trovata is None:
+                continue
+            chieste, valore = trovata
+            giuste = [o for o in campo.options if _parole(o) in (_SI if valore else _NO)]
+            if len(giuste) == 1:
+                azioni += [FillAction(campo, chiave, giuste[0]) for chiave in sorted(chieste)]
+        elif campo.kind == "radio" or (
+            campo.kind == "checkbox" and _parole(campo.label) in _SI | _NO
+        ):
+            gruppi.setdefault((campo.kind, campo.name, campo.question), []).append(campo)
+        elif campo.kind == "checkbox":
+            # Casella singola: l'affermazione e' la sua etichetta. La domanda
+            # del blocco vale solo se l'etichetta manca — sotto "disposto a
+            # trasferirti?" ci possono essere le caselle "Milano" e "Roma".
+            trovata = risposta(campo.label or campo.question or campo.name or campo.element_id)
+            if trovata is None or _contiene(_pagliaio(campo.question), _ROVESCIA):
+                continue
+            chieste, valore = trovata
+            testo = "true" if valore else "false"
+            azioni += [FillAction(campo, chiave, testo) for chiave in sorted(chieste)]
+
+    for (_kind, nome, domanda), opzioni in gruppi.items():
+        trovata = risposta(domanda or nome)
+        if trovata is None:
+            continue
+        chieste, valore = trovata
+        scelte = [c for c in opzioni if _parole(c.label) in (_SI if valore else _NO)]
+        if len(scelte) == 1:
+            azioni += [FillAction(scelte[0], chiave, "true") for chiave in sorted(chieste)]
+    return azioni
 
 
 def match_fields(detected: list[DetectedField], plan: FieldPlan) -> list[FillAction]:
@@ -116,16 +257,25 @@ def match_fields(detected: list[DetectedField], plan: FieldPlan) -> list[FillAct
     last_name se il form ha un solo campo "Full name" che corrisponde a
     entrambe le liste di parole chiave (capita: "nome" e' contenuto in
     "cognome e nome"). Vince la chiave con il punteggio piu' alto.
+
+    Le domande si'/no vengono prima, cosi' un testo non occupa il loro campo, e
+    una stessa domanda puo' comparire sotto due chiavi: vedi
+    :func:`_azioni_si_no`.
     """
+    azioni = _azioni_si_no(detected, plan.booleans)
+    usati_campo = {id(a.field) for a in azioni}
+
     candidati: list[tuple[int, int, str, DetectedField]] = []
     for chiave, valore in plan.values.items():
         if not valore:
             continue
         parole = _KEYWORDS.get(chiave)
         if parole is None:  # domanda fuori elenco: la chiave e' gia' la label letterale
-            parole = (chiave.lower(),)
+            parole = (chiave,)
         for campo in detected:
-            if campo.kind in ("file",):
+            # Radio e checkbox non ricevono un testo: spuntarne una perche' la
+            # sua domanda nomina la citta' e' una risposta a caso.
+            if campo.kind in ("file", "radio", "checkbox"):
                 continue
             punteggio = _score(campo, parole)
             if punteggio > 0:
@@ -135,9 +285,7 @@ def match_fields(detected: list[DetectedField], plan: FieldPlan) -> list[FillAct
     # sopra lo fa gia' salire in cima a parita' di punteggio).
     candidati.sort(key=lambda c: (c[0], c[1]), reverse=True)
 
-    usati_campo: set[int] = set()
     usati_chiave: set[str] = set()
-    azioni: list[FillAction] = []
     for _punteggio, _ordine, chiave, campo in candidati:
         if chiave in usati_chiave or id(campo) in usati_campo:
             continue
@@ -145,24 +293,6 @@ def match_fields(detected: list[DetectedField], plan: FieldPlan) -> list[FillAct
         usati_campo.add(id(campo))
         valore = plan.values[chiave]
         azioni.append(FillAction(field=campo, logical_key=chiave, value=valore))
-
-    for chiave, vero_falso in plan.booleans.items():
-        parole = _KEYWORDS.get(chiave, (chiave.lower(),))
-        migliore: DetectedField | None = None
-        punteggio_migliore = 0
-        for campo in detected:
-            if campo.kind not in ("checkbox", "radio", "select"):
-                continue
-            if id(campo) in usati_campo:
-                continue
-            punteggio = _score(campo, parole)
-            if punteggio > punteggio_migliore:
-                punteggio_migliore = punteggio
-                migliore = campo
-        if migliore is not None:
-            usati_campo.add(id(migliore))
-            valore = "true" if vero_falso else "false"
-            azioni.append(FillAction(field=migliore, logical_key=chiave, value=valore))
 
     return azioni
 
