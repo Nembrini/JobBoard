@@ -26,6 +26,9 @@ if (!allowed && process.env.NODE_ENV === "production") {
   );
 }
 
+/** Quanto vale un login al massimo, anche se la dashboard si apre ogni giorno. */
+const DURATA_MASSIMA_MS = 30 * 24 * 60 * 60 * 1000;
+
 export const { handlers, signIn, signOut, auth } = NextAuth({
   providers: [Google],
   pages: {
@@ -40,10 +43,25 @@ export const { handlers, signIn, signOut, auth } = NextAuth({
       if (!profile?.email || profile.email_verified === false) return false;
       return profile.email.toLowerCase() === allowed;
     },
-    /** L'email finisce nel token JWT, così le pagine non devono interrogare Google. */
+    /**
+     * L'email finisce nel token JWT, così le pagine non devono interrogare Google.
+     *
+     * Gira anche a ogni lettura della sessione, ed è lì che un cookie già emesso
+     * si può ancora respingere (`null` lo cancella): se l'indirizzo non è più
+     * quello ammesso, o se il login è troppo vecchio. Senza la seconda regola un
+     * cookie rubato si rinnoverebbe da solo per sempre.
+     *
+     * Per chiudere subito tutte le sessioni si cambia `AUTH_SECRET`.
+     */
     jwt({ token, profile }) {
-      if (profile?.email) token.email = profile.email;
-      return token;
+      if (profile?.email) {
+        token.email = profile.email;
+        token.loginAt = Date.now();
+        return token;
+      }
+      if (token.email?.toLowerCase() !== allowed) return null;
+      if (typeof token.loginAt !== "number") return null;
+      return Date.now() - token.loginAt > DURATA_MASSIMA_MS ? null : token;
     },
     session({ session, token }) {
       if (token.email) session.user.email = token.email;
@@ -52,8 +70,9 @@ export const { handlers, signIn, signOut, auth } = NextAuth({
   },
   session: {
     strategy: "jwt",
-    // Trenta giorni: è un'app personale usata dal telefono, e rifare il login
-    // ogni settimana sarebbe l'unico motivo per smettere di aprirla.
-    maxAge: 60 * 60 * 24 * 30,
+    // Sette giorni **senza aprirla**: ogni visita rinnova il cookie, quindi chi la
+    // usa dal telefono non rifà il login ogni settimana, ma un dispositivo
+    // dimenticato si chiude da solo. Il tetto complessivo sta in `jwt`.
+    maxAge: 60 * 60 * 24 * 7,
   },
 });
