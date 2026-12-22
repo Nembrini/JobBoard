@@ -2,6 +2,7 @@ import Link from "next/link";
 import { ArrowLeft } from "lucide-react";
 
 import { MatchDetail } from "@/components/match-detail";
+import { SegnaVisto } from "@/components/segna-visto";
 import { SiteHeader } from "@/components/site-header";
 import { requireSession } from "@/lib/dal";
 
@@ -30,6 +31,7 @@ export default async function AnnuncioPage({ params }: PageProps<"/annuncio/[id]
           Tutti gli annunci
         </Link>
         <MatchDetail matchId={Number.parseInt(id, 10)} />
+        <SegnaVisto matchId={Number.parseInt(id, 10)} />
       </main>
     </>
   );

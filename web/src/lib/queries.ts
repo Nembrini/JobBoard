@@ -316,6 +316,22 @@ export async function setMatchStatus(matchId: number, status: MatchStatus) {
 }
 
 /**
+ * Il dettaglio è stato aperto: solo un annuncio mai aperto diventa «visto».
+ * Shortlist, nascosto e candidato restano come sono — per questo non passa da
+ * `setMatchStatus`, che da «visto» toglie dalla shortlist e ripristina un
+ * nascosto. Torna `true` se ha scritto.
+ */
+export async function markMatchSeen(matchId: number): Promise<boolean> {
+  await guard();
+  const toccate = await getDb()
+    .update(match)
+    .set({ status: "seen", updatedAt: new Date() })
+    .where(and(eq(match.id, matchId), eq(match.status, "new")))
+    .returning({ id: match.id });
+  return toccate.length > 0;
+}
+
+/**
  * I valori da mettere nei menu a tendina dei filtri.
  *
  * Ricavati dai dati e non da un elenco fisso: mostrare "Portogallo" quando non

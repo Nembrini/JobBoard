@@ -1,5 +1,6 @@
 import { DrawerShell } from "@/components/drawer-shell";
 import { MatchDetail } from "@/components/match-detail";
+import { SegnaVisto } from "@/components/segna-visto";
 import { requireSession } from "@/lib/dal";
 
 /**
@@ -17,6 +18,7 @@ export default async function AnnuncioInDrawer({ params }: PageProps<"/annuncio/
   return (
     <DrawerShell>
       <MatchDetail matchId={Number.parseInt(id, 10)} />
+      <SegnaVisto matchId={Number.parseInt(id, 10)} />
     </DrawerShell>
   );
 }
