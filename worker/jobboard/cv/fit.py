@@ -23,7 +23,7 @@ import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ..ai.client import LLMProvider, LLMUsage
+from ..ai.client import LLMError, LLMProvider, LLMUsage
 from ..ai.tailor import TailoredCV, compress
 from ..ai.validator import Violazione, validate
 from ..models import Job
@@ -82,7 +82,7 @@ def _stampa(
     # se il documento va bene, `content_pages` di quanto sfora — che e' cio' che
     # decide quante parole chiedere di togliere.
     pagine = page_count(destinazione)
-    contenuto = content_pages(destinazione)
+    contenuto = content_pages(destinazione, margine_mm=densita.margine_mm)
     log.debug("densita' %spt: %d pagine (%.2f di contenuto)", densita.punto, pagine, contenuto)
     return pagine, contenuto
 
@@ -122,16 +122,22 @@ def fit_to_one_page(
             )
             break
 
-        risultato = compress(
-            provider,
-            report.cv,
-            profile,
-            job,
-            eccesso=eccesso,
-            lingua=lingua,
-            applicant_info=applicant_info,
-            model=model,
-        )
+        try:
+            risultato = compress(
+                provider,
+                report.cv,
+                profile,
+                job,
+                eccesso=eccesso,
+                lingua=lingua,
+                applicant_info=applicant_info,
+                model=model,
+            )
+        except LLMError as exc:
+            # Il CV che c'e' e' gia' validato: un modello che non risponde non
+            # deve buttarlo. Si passa alla densita', e se non basta esce lungo.
+            log.warning("compressione fallita, tengo il CV precedente: %s", exc)
+            break
         report.usi.append(risultato.usage)
         report.compressioni += 1
 
