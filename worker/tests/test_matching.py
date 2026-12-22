@@ -983,3 +983,12 @@ def test_i_salvataggi_intermedi_non_tolgono_annunci_al_digest(
     assert report.new_job_ids == set(range(1, 13))
     assert report.match_ids.keys() == report.new_job_ids
     assert len(db._match()) == 12
+
+
+# --- il tetto dello stadio 2 --------------------------------------------------
+
+
+def test_la_riserva_non_supera_il_tetto() -> None:
+    """``jb match --top 5`` con la riserva a 10 faceva 10 chiamate."""
+    finalisti = select_finalists(_ranked(*range(12)), 5, 10, set(range(12)))
+    assert len(finalisti) == 5

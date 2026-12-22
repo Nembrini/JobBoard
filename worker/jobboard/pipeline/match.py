@@ -188,6 +188,8 @@ def select_finalists(
     Un annuncio a budget che vince gia' un posto per merito non consuma la riserva —
     la riserva serve solo a chi altrimenti resterebbe fuori.
     """
+    # La riserva sta dentro il tetto: ``--top 5`` con la riserva a 10 faceva 10 chiamate.
+    reserved_n = min(reserved_n, quanti)
     if reserved_n <= 0 or not budget_ids:
         return list(ranked[:quanti])
 
