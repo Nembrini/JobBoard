@@ -22,6 +22,7 @@ import httpx
 import pytest
 
 from jobboard.config import Settings
+from jobboard.models.enums import SalaryPeriod
 from jobboard.sources.base import HttpClient, SearchQuery, SourceError
 from jobboard.sources.jsearch import (
     JSearchAdapter,
@@ -374,3 +375,96 @@ def test_ogni_parola_viene_cercata_in_ogni_citta(
             if dove
         }
         assert viste == set(itertools.product(parole, citta))
+
+
+def _raccolta(*stati: int) -> tuple[JSearchAdapter, int, int]:
+    """Adapter, richieste partite e annunci letti: un annuncio per ogni 200."""
+    partite = 0
+    coda = list(stati)
+
+    def risponde(_: httpx.Request) -> httpx.Response:
+        nonlocal partite
+        partite += 1
+        annuncio = {**ANNUNCIO, "job_uid": str(partite)}
+        stato = coda.pop(0) if coda else 200
+        return httpx.Response(stato, json={"data": {"jobs": [annuncio]}})
+
+    settings = Settings(_env_file=None, rapidapi_key="finta")  # type: ignore[call-arg]
+    adapter = JSearchAdapter(settings)
+    http = HttpClient(rate_limit_per_min=1_000_000)
+    with httpx.Client(transport=httpx.MockTransport(risponde)) as finto:
+        http._client = finto
+        letti = list(adapter.fetch(SearchQuery(PAROLE, PAESI), http))
+    return adapter, partite, len(letti)
+
+
+def test_un_503_su_una_ricerca_non_scarta_le_successive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    adapter, partite, letti = _raccolta(503, 503, 503, 503)
+
+    # Quattro tentativi per la prima, le altre due richieste del budget vanno avanti.
+    assert (partite, letti) == (6, 2)
+    assert len(adapter.warnings) == 1
+
+
+def test_il_budget_finito_non_conta_come_guasto(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    adapter, partite, letti = _raccolta(503, 503)
+
+    assert (partite, letti) == (6, 4)
+    assert adapter.warnings == []
+
+
+def test_il_budget_finito_a_meta_ritentativi_tiene_gli_annunci_letti(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    adapter, partite, letti = _raccolta(200, 200, 200, 200, 200, 503)
+
+    assert (partite, letti) == (6, 5)
+    assert len(adapter.warnings) == 1
+
+
+@pytest.mark.parametrize(("stati", "richieste"), [((200, 403), 2), ((200, 429, 429, 429, 429), 5)])
+def test_un_errore_che_vale_per_ogni_ricerca_non_brucia_il_budget(
+    stati: tuple[int, ...], richieste: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Chiave rifiutata o quota finita: le ricerche dopo fallirebbero uguali."""
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    adapter, partite, letti = _raccolta(*stati)
+
+    assert (partite, letti) == (richieste, 1)
+    assert len(adapter.warnings) == 1
+
+
+def test_una_ral_settimanale_non_diventa_mensile() -> None:
+    entry = {
+        **ANNUNCIO,
+        "job_min_salary": 1000,
+        "job_max_salary": 1200,
+        "job_salary_period": "WEEK",
+    }
+    job = _to_raw_job(entry, "it")
+    assert job is not None
+    assert (job.salary_min, job.salary_max, job.salary_period) == (
+        52_000,
+        62_400,
+        SalaryPeriod.YEARLY,
+    )
+
+
+def test_la_spiegazione_del_403_arriva_intera_in_run_error() -> None:
+    """``fetch_each`` tagliava a 300 caratteri, prima delle istruzioni per rimediare."""
+
+    def risponde(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(403, text="You are not subscribed to this API.")
+
+    settings = Settings(_env_file=None, rapidapi_key="finta")  # type: ignore[call-arg]
+    adapter = JSearchAdapter(settings)
+    http = HttpClient(rate_limit_per_min=1_000_000)
+    with httpx.Client(transport=httpx.MockTransport(risponde)) as finto:
+        http._client = finto
+        with pytest.raises(SourceError, match="non per account"):
+            list(adapter.fetch(SearchQuery(PAROLE, PAESI), http))

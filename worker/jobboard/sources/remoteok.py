@@ -65,6 +65,11 @@ def _to_raw_job(entry: dict[str, Any]) -> RawJob | None:
     if not (job_id and title and company and url):
         return None
 
+    # Lo zero significa "non dichiarata": passarlo avanti creerebbe annunci con RAL
+    # zero indistinguibili da quelli davvero mal pagati.
+    minimo = _positive(entry.get("salary_min"))
+    massimo = _positive(entry.get("salary_max"))
+
     return RawJob(
         source=RemoteOkAdapter.slug,
         external_id=str(job_id),
@@ -75,14 +80,13 @@ def _to_raw_job(entry: dict[str, Any]) -> RawJob | None:
         location=str(entry.get("location") or "") or None,
         is_remote=True,
         posted_at=from_epoch(entry.get("epoch")),
-        # Lo zero significa "non dichiarata": passarlo avanti creerebbe annunci
-        # con RAL zero indistinguibili da quelli davvero mal pagati.
-        salary_min=_positive(entry.get("salary_min")),
-        salary_max=_positive(entry.get("salary_max")),
+        salary_min=minimo,
+        salary_max=massimo,
         # RemoteOK pubblica cifre annue in dollari senza dichiarare né la valuta
-        # né il periodo: entrambi sono convenzioni della board, non dati.
-        salary_currency="USD" if _positive(entry.get("salary_min")) else None,
-        salary_period=SalaryPeriod.YEARLY if _positive(entry.get("salary_min")) else None,
+        # né il periodo: entrambi sono convenzioni della board, non dati. Basta uno
+        # dei due estremi: senza valuta, a valle un massimo diventerebbe euro.
+        salary_currency="USD" if minimo or massimo else None,
+        salary_period=SalaryPeriod.YEARLY if minimo or massimo else None,
         apply_url=str(entry.get("apply_url") or "") or None,
         raw=entry,
     )

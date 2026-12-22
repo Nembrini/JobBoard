@@ -17,6 +17,8 @@ dependencies = [
     # --- config e validazione ---
     "pydantic>=2.10",
     "pydantic-settings>=2.7",
+    # Il "giorno" dei budget e' quello di Roma, e Windows non ha un database dei fusi.
+    "tzdata; sys_platform == 'win32'",
 
     # --- rete ---
     "httpx>=0.28",

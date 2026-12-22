@@ -39,22 +39,29 @@ class ArbeitnowAdapter(SourceAdapter):
     def fetch(self, query: SearchQuery, http: HttpClient) -> Iterator[RawJob]:
         max_pages = int(self.config.get("max_pages", self.default_max_pages))
         wanted = tuple(k.lower() for k in query.keywords)
-        seen = 0
+        finite = False
 
-        for page in range(1, max_pages + 1):
-            payload = http.get_json(_ENDPOINT, params={"page": page})
-            entries = payload.get("data") or []
-            if not entries:
-                break
-
+        def pagina(numero: int) -> Iterator[RawJob]:
+            nonlocal finite
+            entries = http.get_json(_ENDPOINT, params={"page": numero}).get("data") or []
+            finite = not entries
             for entry in entries:
                 job = _to_raw_job(entry)
-                if job is None or not title_matches(job.title, wanted):
-                    continue
-                yield job
-                seen += 1
-                if seen >= query.max_results_per_keyword * max(len(wanted), 1):
+                if job is not None and title_matches(job.title, wanted):
+                    yield job
+
+        def pagine() -> Iterator[tuple[str, Iterator[RawJob]]]:
+            # Si ferma alla prima pagina vuota; una pagina caduta invece non dice
+            # niente su quelle dopo.
+            for numero in range(1, max_pages + 1):
+                if finite:
                     return
+                yield f"pagina {numero}", pagina(numero)
+
+        for letti, job in enumerate(self.fetch_each(pagine()), start=1):
+            yield job
+            if letti >= query.max_results_per_keyword * max(len(wanted), 1):
+                return
 
 
 def _to_raw_job(entry: dict[str, Any]) -> RawJob | None:

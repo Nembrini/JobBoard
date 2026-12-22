@@ -8,6 +8,8 @@ partire i ritentativi, cioe' decine di secondi di attesa per test.
 
 from __future__ import annotations
 
+import json
+import traceback
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any
@@ -16,9 +18,22 @@ import httpx
 import pytest
 
 from jobboard.config import Settings
+from jobboard.models.enums import SalaryPeriod
+from jobboard.pipeline.normalize import normalize
 from jobboard.sources.adzuna import AdzunaAdapter
+from jobboard.sources.arbeitnow import ArbeitnowAdapter
 from jobboard.sources.ats import AshbyAdapter, GreenhouseAdapter, LeverAdapter, WorkableAdapter
-from jobboard.sources.base import HttpClient, RawJob, SearchQuery, SourceError, title_matches
+from jobboard.sources.base import (
+    HttpClient,
+    RawJob,
+    SearchQuery,
+    SourceError,
+    SourceTemporaryError,
+    title_matches,
+)
+from jobboard.sources.jooble import JoobleAdapter
+from jobboard.sources.remoteok import RemoteOkAdapter
+from jobboard.sources.remotive import RemotiveAdapter
 
 Risposta = Callable[[httpx.Request], httpx.Response]
 
@@ -364,3 +379,153 @@ def test_un_carattere_non_valido_viene_tolto_e_non_ferma_la_fonte() -> None:
     assert job.title == "Sviluppatore"
     assert job.company == "Acme \U0001f680"  # un'emoji intera resta
     assert job.raw == {"aSviluppatore": ["Sviluppatore", {"n": 1, "b": "Sviluppatore"}]}
+
+
+# --- errori di rete che non sono TransportError -------------------------------
+
+
+@pytest.mark.parametrize(
+    ("errore", "temporaneo", "tentativi"),
+    [
+        (httpx.TooManyRedirects("giro infinito"), False, 1),
+        (httpx.InvalidURL("URL rotto"), False, 1),
+        # Un corpo compresso male e' un guasto del server: vale la pena riprovare.
+        (httpx.DecodingError("gzip rotto"), True, 4),
+    ],
+)
+def test_ogni_errore_di_httpx_diventa_un_errore_di_fonte(
+    errore: Exception, temporaneo: bool, tentativi: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Chi legge una fonte cattura ``SourceError``: un errore grezzo la fa cadere tutta."""
+    monkeypatch.setattr("time.sleep", lambda _: None)
+
+    def rotta(_: httpx.Request) -> httpx.Response:
+        raise errore
+
+    with client(rotta) as http, pytest.raises(SourceError) as caduta:
+        http.get_text("https://x/")
+
+    assert isinstance(caduta.value, SourceTemporaryError) is temporaneo
+    assert http.calls == tentativi
+
+
+# --- un guasto su una ricerca non scarta le altre -----------------------------
+
+
+def _jooble(n: int) -> httpx.Response:
+    return httpx.Response(200, json={"jobs": [{"id": n, "title": "Dev", "link": "https://x/1"}]})
+
+
+def test_jooble_una_ricerca_in_503_non_scarta_le_successive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("time.sleep", lambda _: None)
+
+    def risponde(request: httpx.Request) -> httpx.Response:
+        chiesto = json.loads(request.content)["keywords"]
+        return httpx.Response(503) if chiesto == "a" else _jooble(1)
+
+    adapter = JoobleAdapter(SETTINGS)
+    annunci = raccogli(adapter, risponde, SearchQuery(keywords=("a", "b"), countries=("it",)))
+
+    assert [a.external_id for a in annunci] == ["1"]
+    assert len(adapter.warnings) == 1 and adapter.warnings[0].startswith("jooble/it a: ")
+
+
+def test_remotive_una_categoria_in_503_non_scarta_le_altre(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    annuncio = {"id": 7, "title": "Software Developer", "company_name": "Acme", "url": "https://x"}
+
+    def risponde(request: httpx.Request) -> httpx.Response:
+        if request.url.params["category"] == "software-dev":
+            return httpx.Response(503)
+        return httpx.Response(200, json={"jobs": [annuncio]})
+
+    adapter = RemotiveAdapter(SETTINGS)
+    annunci = raccogli(adapter, risponde)
+
+    # Lo stesso annuncio sta in due categorie: esce una volta sola.
+    assert [a.external_id for a in annunci] == ["7"]
+    assert len(adapter.warnings) == 1
+    assert adapter.warnings[0].startswith("remotive/software-dev: ")
+
+
+def test_arbeitnow_una_pagina_in_503_non_scarta_le_successive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    chieste: list[str] = []
+
+    def risponde(request: httpx.Request) -> httpx.Response:
+        pagina = request.url.params["page"]
+        chieste.append(pagina)
+        if pagina == "1":
+            return httpx.Response(503)
+        annuncio = {"slug": "s", "title": "Software Developer", "company_name": "Acme"}
+        return httpx.Response(200, json={"data": [annuncio] if pagina == "2" else []})
+
+    adapter = ArbeitnowAdapter(SETTINGS)
+    annunci = raccogli(adapter, risponde)
+
+    assert [a.external_id for a in annunci] == ["s"]
+    assert len(adapter.warnings) == 1
+    # La pagina vuota resta la fine dell'elenco: la 4 non si chiede.
+    assert chieste == ["1"] * 4 + ["2", "3"]
+
+
+# --- le chiavi non finiscono nei messaggi -------------------------------------
+
+
+@pytest.mark.parametrize(
+    "risposta",
+    [
+        # La pagina d'errore ripete il percorso chiesto, a cavallo del taglio a 200.
+        httpx.Response(403, text="x" * 190 + "/api/SEGRETISSIMA-123 not found"),
+        httpx.Response(503),
+        httpx.Response(200, text="<html>manutenzione</html>"),
+        httpx.ConnectError("https://jooble.org/api/SEGRETISSIMA-123 irraggiungibile"),
+    ],
+)
+def test_la_chiave_non_compare_negli_errori(
+    risposta: httpx.Response | Exception, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Jooble ha la chiave nell'URL: il messaggio arriva in console e in ``run.error``."""
+    monkeypatch.setattr("time.sleep", lambda _: None)
+
+    def risponde(_: httpx.Request) -> httpx.Response:
+        if isinstance(risposta, Exception):
+            raise risposta
+        return risposta
+
+    settings = Settings(_env_file=None, jooble_api_key="SEGRETISSIMA-123")  # type: ignore[call-arg]
+    adapter = JoobleAdapter(settings)
+    query = SearchQuery(keywords=("a",), countries=("it",))
+    http = adapter.new_client()
+    with httpx.Client(transport=httpx.MockTransport(risponde)) as finto:
+        http._client = finto
+        with pytest.raises(SourceError) as caduta:
+            list(adapter.fetch(query, http))
+
+    testo = "".join(traceback.format_exception(caduta.value)) + " ".join(adapter.warnings)
+    assert "SEGRE" not in testo
+    assert "jooble.org/api/***" in testo
+
+
+# --- RemoteOK -----------------------------------------------------------------
+
+
+def test_remoteok_con_la_sola_ral_massima_restano_dollari() -> None:
+    entry = {
+        "id": "1",
+        "position": "Software Developer",
+        "company": "Acme",
+        "url": "https://x",
+        "salary_min": 0,
+        "salary_max": 90000,
+    }
+    [annuncio] = raccogli(RemoteOkAdapter(SETTINGS), lambda _: httpx.Response(200, json=[entry]))
+
+    assert (annuncio.salary_currency, annuncio.salary_period) == ("USD", SalaryPeriod.YEARLY)
+    assert normalize(annuncio).salary.currency == "USD"

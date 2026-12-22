@@ -295,6 +295,25 @@ def test_la_pagina_non_si_scarica_per_un_titolo_che_il_filtro_scarta() -> None:
     assert "/job/1379357500/" not in rete.chiamate
 
 
+def test_un_redirect_ciclico_su_un_annuncio_non_ferma_le_board() -> None:
+    """La data si legge fuori da ``fetch_each``: un errore grezzo di httpx
+    faceva cadere l'intera fonte, board successive comprese."""
+    base = Rete()
+
+    def risponde(request: httpx.Request) -> httpx.Response:
+        if request.url.path.startswith("/job/1379357355/"):
+            return httpx.Response(302, headers={"location": str(request.url)})
+        return base(request)
+
+    with client(risponde) as http:
+        assert http._client is not None
+        http._client.follow_redirects = True
+        annunci = list(_adapter().fetch(QUERY, http))
+
+    assert [a.ats_job_id for a in annunci] == ["1379357355", "1379357400"]
+    assert [a.posted_at is None for a in annunci] == [True, False]
+
+
 def test_una_pagina_che_non_risponde_non_costa_l_annuncio() -> None:
     def risponde(request: httpx.Request) -> httpx.Response:
         if request.url.path.startswith("/job/"):

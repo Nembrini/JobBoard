@@ -3,8 +3,8 @@
 La chiave viaggia **nel percorso dell'URL**, non in un header: `POST
 https://jooble.org/api/{chiave}`. Comodo per loro, scomodo per noi — significa
 che la chiave finisce in ogni log di rete e in ogni messaggio d'errore che
-contenga l'URL. Per questo gli errori di questo modulo mascherano l'URL prima di
-propagarlo.
+contenga l'URL. A toglierla dai messaggi pensa ``HttpClient`` (``segreti``), per
+tutte le fonti.
 
 Limite importante: il campo `snippet` **non è la job description**, è un estratto
 di due righe con i termini cercati evidenziati in `<b>`. Per il matching serve
@@ -16,7 +16,6 @@ unifica e il testo buono vince.
 
 from __future__ import annotations
 
-import re
 from collections.abc import Iterator
 from typing import Any
 
@@ -61,28 +60,21 @@ class JoobleAdapter(SourceAdapter):
         if missing := self.missing_settings():
             raise SourceError(f"Jooble non configurato: manca {', '.join(missing)}")
 
+        yield from self.fetch_each(
+            (f"{country} {keyword}", self._search(http, country, keyword))
+            for country in query.countries
+            for keyword in query.keywords
+        )
+
+    def _search(self, http: HttpClient, country: str, keyword: str) -> Iterator[RawJob]:
         url = _ENDPOINT.format(key=self.settings.jooble_api_key.get_secret_value())
-        for country in query.countries:
-            location = _COUNTRY_NAMES.get(country.upper(), country)
-            for keyword in query.keywords:
-                payload = self._search(http, url, keyword, location)
-                for entry in payload.get("jobs") or []:
-                    job = _to_raw_job(entry, country.upper())
-                    if job is not None:
-                        yield job
-
-    def _search(self, http: HttpClient, url: str, keyword: str, location: str) -> dict[str, Any]:
-        try:
-            result = http.post_json(url, {"keywords": keyword, "location": location, "page": "1"})
-        except SourceError as exc:
-            # Il messaggio contiene l'URL, e l'URL contiene la chiave.
-            raise type(exc)(_mask(str(exc))) from None
-        return result if isinstance(result, dict) else {}
-
-
-def _mask(message: str) -> str:
-    """Sostituisce la chiave nell'URL, ovunque compaia nel messaggio."""
-    return re.sub(r"(jooble\.org/api/)[^/\s]+", r"\1***", message)
+        location = _COUNTRY_NAMES.get(country.upper(), country)
+        result = http.post_json(url, {"keywords": keyword, "location": location, "page": "1"})
+        payload = result if isinstance(result, dict) else {}
+        for entry in payload.get("jobs") or []:
+            job = _to_raw_job(entry, country.upper())
+            if job is not None:
+                yield job
 
 
 def _to_raw_job(entry: dict[str, Any], country: str) -> RawJob | None:
