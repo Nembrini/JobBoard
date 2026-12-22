@@ -13,13 +13,16 @@ run notturna.
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
+import itertools
+import math
 
 import httpx
 import pytest
 
 from jobboard.config import Settings
-from jobboard.sources.base import HttpClient, SearchQuery
+from jobboard.sources.base import HttpClient, SearchQuery, SourceError
 from jobboard.sources.jsearch import (
     JSearchAdapter,
     _da_relativa,
@@ -294,7 +297,9 @@ def test_le_province_ruotano_a_ogni_ricerca_e_a_ogni_giorno() -> None:
     assert oggi[0][2] != domani[0][2]
 
 
-def _interroga(query: SearchQuery, stati: list[int] | None = None) -> list[httpx.QueryParams]:
+def _interroga(
+    query: SearchQuery, stati: list[int] | None = None, residuo: int | None = None
+) -> list[httpx.QueryParams]:
     """Le richieste partite davvero, con il client vero e la rete finta."""
     partite: list[httpx.QueryParams] = []
     coda = list(stati or [])
@@ -307,7 +312,11 @@ def _interroga(query: SearchQuery, stati: list[int] | None = None) -> list[httpx
     http = HttpClient(rate_limit_per_min=1_000_000)
     with httpx.Client(transport=httpx.MockTransport(risponde)) as finto:
         http._client = finto
-        list(JSearchAdapter(settings).fetch(query, http))
+        adapter = JSearchAdapter(settings)
+        adapter.residuo = residuo
+        # Le richieste partite si contano anche quando l'ultima ricerca cade.
+        with contextlib.suppress(SourceError):
+            list(adapter.fetch(query, http))
     return partite
 
 
@@ -323,3 +332,45 @@ def test_la_ricerca_nomina_la_citta() -> None:
 def test_i_ritentativi_consumano_il_budget(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("time.sleep", lambda _: None)
     assert len(_interroga(SearchQuery(PAROLE, PAESI), [503, 503])) == 6
+
+
+def test_un_503_sull_ultima_ricerca_non_sfora(monkeypatch: pytest.MonkeyPatch) -> None:
+    """I ritentativi stanno dentro una sola chiamata: ne partivano 9 su 6."""
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    stati = [200] * 5 + [503] * 4
+    assert len(_interroga(SearchQuery(PAROLE, PAESI), stati)) == 6
+
+
+@pytest.mark.parametrize("residuo", [0, 2])
+def test_si_spende_solo_il_residuo_di_oggi(residuo: int) -> None:
+    tutte = _interroga(SearchQuery(PAROLE, PAESI))
+    ripetuta = _interroga(SearchQuery(PAROLE, PAESI), residuo=residuo)
+    # Le stesse ricerche di prima, solo meno.
+    assert [p["query"] for p in ripetuta] == [p["query"] for p in tutte[:residuo]]
+
+
+@pytest.mark.parametrize(("paesi", "budget"), [(PAESI, 6), (("it",), 1)])
+@pytest.mark.parametrize(
+    ("quante_parole", "quante_citta"), list(itertools.product(range(1, 7), repeat=2))
+)
+def test_ogni_parola_viene_cercata_in_ogni_citta(
+    quante_parole: int, quante_citta: int, paesi: tuple[str, ...], budget: int
+) -> None:
+    """Con 6 parole e 3 citta' "software developer" si cercava solo a Milano.
+
+    N = parole x citta + mcm(parole, citta) giorni bastano anche con una sola
+    ricerca locale al giorno: ogni giro di mcm ricerche copre coppie nuove, e il
+    giro dopo le copre tutte spostate di una citta'.
+    """
+    parole, citta = PAROLE[:quante_parole], tuple("ABCDEF"[:quante_citta])
+    giorni = quante_parole * quante_citta + math.lcm(quante_parole, quante_citta)
+    for partenza in (0, 1, 17, 100):
+        viste = {
+            (parola, dove)
+            for n in range(partenza, partenza + giorni)
+            for parola, _, dove in ricerche_del_giorno(
+                parole, paesi, budget, OGGI + dt.timedelta(days=n), citta
+            )
+            if dove
+        }
+        assert viste == set(itertools.product(parole, citta))

@@ -7,7 +7,9 @@ rischio concreto di ban dell'account (vedi ARCHITECTURE.md §2.1).
 **Il piano gratuito è ~200 chiamate al mese, cioè 6-7 al giorno.** È la risorsa
 più scarsa dell'intero sistema, e l'adapter è costruito attorno a questo vincolo:
 
-- un budget giornaliero esplicito, che l'adapter si rifiuta di superare;
+- un budget giornaliero esplicito (``source.daily_call_budget``), che l'adapter si
+  rifiuta di superare: il residuo di oggi glielo passa la raccolta, e i ritentativi
+  HTTP ci stanno dentro;
 - le ricerche del giorno sono poche e **ruotano** (`ricerche_del_giorno`): due
   terzi in Italia, un terzo all'estero, l'Italia per prima così se i ritentativi
   mangiano il budget a restare fuori è l'estero;
@@ -37,6 +39,7 @@ from typing import Any
 from ..models.enums import SalaryPeriod
 from .base import (
     RICERCA_ITALIANA,
+    ROMA,
     HttpClient,
     RawJob,
     SearchQuery,
@@ -114,9 +117,13 @@ def ricerche_del_giorno(
     # trova i remoti italiani.
     locali = _giro(parole, giorno, round(in_italia * 3 / 4)) if citta else []
     nazionali = _giro(parole, giorno + len(locali), in_italia - len(locali))
-    piano: list[Ricerca] = [
-        (p, "it", citta[(giorno + i) % len(citta)]) for i, p in enumerate(locali)
-    ]
+    # Come per l'estero piu' sotto: a ogni giro completo la citta' slitta di uno,
+    # altrimenti con sei parole e tre province "software developer" si cercava solo a
+    # Milano, tutto l'anno.
+    piano: list[Ricerca] = []
+    for i, p in enumerate(locali):
+        k = giorno + i
+        piano.append((p, "it", citta[(k + k // math.lcm(len(parole), len(citta))) % len(citta)]))
     piano += [(p, "it", None) for p in nazionali]
 
     # All'estero le parole italiane non trovano niente: ruotano solo in Italia.
@@ -144,27 +151,30 @@ class JSearchAdapter(SourceAdapter):
     display_name = "JSearch (Google for Jobs)"
     required_settings = ("rapidapi_key",)
     default_rate_limit_per_min = 10
-    #: Sei chiamate al giorno esauriscono ~180 delle ~200 mensili, lasciando un
-    #: margine per le prove manuali.
+    #: Sei chiamate al giorno, run manuali e ritentativi compresi, sono al piu' 186
+    #: delle ~200 mensili.
     default_daily_budget = 6
 
     def fetch(self, query: SearchQuery, http: HttpClient) -> Iterator[RawJob]:
         if missing := self.missing_settings():
             raise SourceError(f"JSearch non configurato: manca {', '.join(missing)}")
 
-        budget = int(self.config.get("daily_budget", self.default_daily_budget or 6))
+        budget = self.budget if self.budget is not None else self.default_daily_budget or 6
+        residuo = self.residuo if self.residuo is not None else budget
         # Si contano le richieste **davvero partite**, non i giri di ciclo. La
         # differenza sono i retry: un 429 o un 5xx fa ripartire la chiamata, e
         # quella seconda richiesta consuma un credito esattamente come la prima.
         # Con sei giri di ciclo se ne sono viste sette partire, cioe' un credito
         # in piu' di quelli messi in conto — su una quota di ~200 al mese, un
         # errore che si accumula.
-        inizio = http.calls
+        http.tetto = http.calls + residuo
 
+        # Il piano si fa sul budget intero e non sul residuo: cosi' una seconda run
+        # dello stesso giorno rifa' le stesse ricerche, solo meno.
         for keyword, country, city in ricerche_del_giorno(
-            query.keywords, query.countries, budget, dt.date.today(), query.cities
+            query.keywords, query.countries, budget, dt.datetime.now(ROMA).date(), query.cities
         ):
-            if http.calls - inizio >= budget:
+            if http.calls >= http.tetto:
                 log.warning(
                     "budget JSearch esaurito (%d chiamate): saltate le ricerche "
                     "rimanenti, riprendono domani",
