@@ -2,7 +2,7 @@
 
 import { useRouter } from "next/navigation";
 import { useState, useTransition } from "react";
-import { EyeOff, Loader2, Send, Star } from "lucide-react";
+import { Eye, EyeOff, Loader2, Send, Star } from "lucide-react";
 
 import type { MatchStatus } from "@/db/schema";
 
@@ -32,7 +32,15 @@ export function RowActions({
   const router = useRouter();
   const [pending, startTransition] = useTransition();
   const [locale, setLocale] = useState<MatchStatus>(status);
+  const [daServer, setDaServer] = useState(status);
   const [errore, setErrore] = useState(false);
+
+  // La riga sopravvive al refresh: se il server dice altro (la candidatura è
+  // stata segnata inviata dalla scheda dell'annuncio), vince lui.
+  if (status !== daServer) {
+    setDaServer(status);
+    setLocale(status);
+  }
 
   async function cambia(nuovo: MatchStatus) {
     const precedente = locale;
@@ -53,10 +61,18 @@ export function RowActions({
       setErrore(true);
       return;
     }
+    // Il server può aver tenuto un altro stato (un candidato non cambia): si
+    // mostra quello salvato, non quello chiesto.
+    const salvato = (await risposta.json().catch(() => null)) as { status?: MatchStatus } | null;
+    if (salvato?.status) setLocale(salvato.status);
     startTransition(() => router.refresh());
   }
 
   const inShortlist = locale === "shortlist";
+  const nascosto = locale === "hidden";
+  const candidato = locale === "applied";
+  const bloccato = "Candidatura inviata: lo stato resta «candidato»";
+  const stella = inShortlist ? "Togli dalla shortlist" : "Metti in shortlist";
   // Bersagli da dito: 36px stretti e 40px comodi. Sotto i 36 su un telefono
   // si sbaglia bottone, e qui uno dei tre nasconde l'annuncio.
   const dimensione = compact ? "size-9" : "size-10";
@@ -66,11 +82,11 @@ export function RowActions({
       <button
         type="button"
         onClick={() => cambia(inShortlist ? "seen" : "shortlist")}
-        disabled={pending}
+        disabled={pending || candidato}
         aria-pressed={inShortlist}
-        aria-label={inShortlist ? "Togli dalla shortlist" : "Metti in shortlist"}
-        title={inShortlist ? "Togli dalla shortlist" : "Metti in shortlist"}
-        className={`${dimensione} hover:bg-accent grid place-items-center rounded-md transition-colors ${
+        aria-label={candidato ? bloccato : stella}
+        title={candidato ? bloccato : stella}
+        className={`${dimensione} hover:bg-accent grid place-items-center rounded-md transition-colors disabled:opacity-40 disabled:hover:bg-transparent ${
           inShortlist ? "text-amber-500" : "text-muted-foreground"
         }`}
       >
@@ -79,13 +95,20 @@ export function RowActions({
 
       <button
         type="button"
-        onClick={() => cambia("hidden")}
-        disabled={pending}
-        aria-label="Nascondi questo annuncio"
-        title="Nascondi: non verrà più riproposto"
-        className={`${dimensione} text-muted-foreground hover:bg-accent grid place-items-center rounded-md transition-colors`}
+        // Ripristinare torna a "visto": lo stato di prima non è conservato.
+        onClick={() => cambia(nascosto ? "seen" : "hidden")}
+        disabled={pending || candidato}
+        aria-label={candidato ? bloccato : `${nascosto ? "Ripristina" : "Nascondi"} questo annuncio`}
+        title={
+          candidato
+            ? bloccato
+            : nascosto
+              ? "Ripristina in elenco"
+              : "Nascondi: non verrà più riproposto"
+        }
+        className={`${dimensione} text-muted-foreground hover:bg-accent grid place-items-center rounded-md transition-colors disabled:opacity-40 disabled:hover:bg-transparent`}
       >
-        <EyeOff className="size-4" />
+        {nascosto ? <Eye className="size-4" /> : <EyeOff className="size-4" />}
       </button>
 
       <a

@@ -1,7 +1,7 @@
 import "server-only";
 
 import { cache } from "react";
-import { and, asc, count, desc, eq, gte, inArray, isNotNull, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, gte, inArray, isNotNull, ne, sql } from "drizzle-orm";
 
 import { getDb } from "@/db";
 import {
@@ -101,21 +101,40 @@ const sourcesAgg = sql<string[]>`coalesce(
  * dell'adapter, che è quello giusto.
  */
 
-function whereFor(filters: MatchFilters) {
-  const conditions = [
+/**
+ * Quali annunci la dashboard considera «in elenco».
+ *
+ * Lo usano tabella, totale e opzioni dei filtri: una pastiglia o un numero
+ * calcolati su un insieme diverso porterebbero a liste vuote.
+ */
+function inElenco(showHidden: boolean) {
+  return [
     // Solo gli annunci che hanno superato i filtri duri: quelli fermi allo
     // Stadio 0 restano in tabella per la calibrazione, non per essere mostrati.
     gte(match.reachedStage, 1),
     isNotNull(match.score),
     eq(job.isActive, true),
+    // «Nascondi» scrive solo lo stato: è qui che l'annuncio sparisce davvero.
+    ...(showHidden ? [] : [ne(match.status, "hidden")]),
   ];
+}
+
+function whereFor(filters: MatchFilters) {
+  const conditions = inElenco(filters.showHidden);
 
   if (filters.minScore > 0) conditions.push(gte(match.score, filters.minScore));
   if (filters.workModes.length) conditions.push(inArray(job.workMode, filters.workModes));
   if (filters.countries.length) conditions.push(inArray(job.country, filters.countries));
   if (filters.onlyNew) conditions.push(eq(match.status, "new"));
   if (filters.onlyShortlist) conditions.push(eq(match.status, "shortlist"));
-  if (filters.hideSeen) conditions.push(inArray(match.status, KEPT_WHEN_HIDING_SEEN));
+  if (filters.hideSeen) {
+    // Un nascosto è anche «già visto»: senza aggiungerlo, questo filtro
+    // annullerebbe «Mostra nascosti».
+    const tenuti: MatchStatus[] = filters.showHidden
+      ? [...KEPT_WHEN_HIDING_SEEN, "hidden"]
+      : KEPT_WHEN_HIDING_SEEN;
+    conditions.push(inArray(match.status, tenuti));
+  }
 
   if (filters.sources.length) {
     conditions.push(sql`exists (
@@ -160,56 +179,56 @@ export async function listMatches(filters: MatchFilters): Promise<MatchPage> {
   await guard();
 
   const where = whereFor(filters);
-  const offset = (filters.page - 1) * filters.perPage;
 
-  const [rows, totals] = await Promise.all([
-    getDb()
-      .select({
-        matchId: match.id,
-        jobId: job.id,
-        score: match.score,
-        status: match.status,
-        title: job.title,
-        company: job.company,
-        city: job.city,
-        otherCities: job.otherCities,
-        // Adzuna e Jooble troncano: il punteggio si basa su un estratto.
-        // Calcolato in SQL per non portare il testo intero nella tabella.
-        partialText: sql<boolean>`char_length(coalesce(${job.descriptionClean}, '')) <= 520`,
-        country: job.country,
-        workMode: job.workMode,
-        contractType: job.contractType,
-        seniority: job.seniority,
-        salaryIsStated: job.salaryIsStated,
-        salaryMin: job.salaryMin,
-        salaryMax: job.salaryMax,
-        salaryCurrency: job.salaryCurrency,
-        salaryPeriod: job.salaryPeriod,
-        jobFamily: job.jobFamily,
-        url: job.url,
-        applyUrl: job.applyUrl,
-        atsType: job.atsType,
-        postedAt: job.postedAt,
-        gaps: match.gaps,
-        sources: sourcesAgg,
-      })
-      .from(match)
-      .innerJoin(job, eq(job.id, match.jobId))
-      .where(where)
-      .orderBy(...orderFor(filters))
-      .limit(filters.perPage)
-      .offset(offset),
-    getDb().select({ total: count() }).from(match).innerJoin(job, eq(job.id, match.jobId)).where(where),
-  ]);
-
+  // Il totale prima delle righe: nascondendo l'ultimo annuncio dell'ultima
+  // pagina, o con un `page` scritto a mano, si finirebbe su una lista vuota.
+  const totals = await getDb()
+    .select({ total: count() })
+    .from(match)
+    .innerJoin(job, eq(job.id, match.jobId))
+    .where(where);
   const total = totals[0]?.total ?? 0;
-  return {
-    items: rows as MatchListItem[],
-    total,
-    page: filters.page,
-    perPage: filters.perPage,
-    pageCount: Math.max(1, Math.ceil(total / filters.perPage)),
-  };
+  const pageCount = Math.max(1, Math.ceil(total / filters.perPage));
+  const page = Math.min(filters.page, pageCount);
+
+  const rows = await getDb()
+    .select({
+      matchId: match.id,
+      jobId: job.id,
+      score: match.score,
+      status: match.status,
+      title: job.title,
+      company: job.company,
+      city: job.city,
+      otherCities: job.otherCities,
+      // Adzuna e Jooble troncano: il punteggio si basa su un estratto.
+      // Calcolato in SQL per non portare il testo intero nella tabella.
+      partialText: sql<boolean>`char_length(coalesce(${job.descriptionClean}, '')) <= 520`,
+      country: job.country,
+      workMode: job.workMode,
+      contractType: job.contractType,
+      seniority: job.seniority,
+      salaryIsStated: job.salaryIsStated,
+      salaryMin: job.salaryMin,
+      salaryMax: job.salaryMax,
+      salaryCurrency: job.salaryCurrency,
+      salaryPeriod: job.salaryPeriod,
+      jobFamily: job.jobFamily,
+      url: job.url,
+      applyUrl: job.applyUrl,
+      atsType: job.atsType,
+      postedAt: job.postedAt,
+      gaps: match.gaps,
+      sources: sourcesAgg,
+    })
+    .from(match)
+    .innerJoin(job, eq(job.id, match.jobId))
+    .where(where)
+    .orderBy(...orderFor(filters))
+    .limit(filters.perPage)
+    .offset((page - 1) * filters.perPage);
+
+  return { items: rows as MatchListItem[], total, page, perPage: filters.perPage, pageCount };
 }
 
 /** Il dettaglio completo, per il drawer. */
@@ -270,15 +289,30 @@ export async function getMatchDetail(matchId: number) {
 
 export type MatchDetail = NonNullable<Awaited<ReturnType<typeof getMatchDetail>>>;
 
-/** Cambia lo stato di un match: shortlist, nascosto, visto. */
+/**
+ * Cambia lo stato di un match: shortlist, nascosto, visto.
+ *
+ * Su un annuncio candidato non scrive: `applied` è un fatto avvenuto, e una
+ * stella che ci passasse sopra lo toglierebbe dalle candidature e lo rimetterebbe
+ * fra gli annunci che il matching rivaluta. Torna lo stato rimasto, così chi ha
+ * chiesto il cambio non mostra come riuscito un click che non lo è.
+ */
 export async function setMatchStatus(matchId: number, status: MatchStatus) {
   await guard();
   const updated = await getDb()
     .update(match)
     .set({ status, updatedAt: new Date() })
-    .where(eq(match.id, matchId))
+    .where(and(eq(match.id, matchId), ne(match.status, "applied")))
     .returning({ id: match.id, status: match.status });
-  return updated[0] ?? null;
+  if (updated[0]) return updated[0];
+
+  // Nessuna riga toccata: o il match non esiste, o è un candidato.
+  const rimasto = await getDb()
+    .select({ id: match.id, status: match.status })
+    .from(match)
+    .where(eq(match.id, matchId))
+    .limit(1);
+  return rimasto[0] ?? null;
 }
 
 /**
@@ -288,20 +322,25 @@ export async function setMatchStatus(matchId: number, status: MatchStatus) {
  * c'è mai stato un annuncio portoghese è un filtro che non fa niente, e
  * dimenticare un paese nuovo è un filtro che manca.
  */
-export async function getFilterOptions() {
+export async function getFilterOptions(showHidden: boolean) {
   await guard();
+
+  const visibile = and(...inElenco(showHidden));
 
   const [countries, sources, publishers] = await Promise.all([
     getDb()
       .selectDistinct({ country: job.country })
       .from(match)
       .innerJoin(job, eq(job.id, match.jobId))
-      .where(and(isNotNull(job.country), isNotNull(match.score), eq(job.isActive, true)))
+      .where(and(visibile, isNotNull(job.country)))
       .orderBy(asc(job.country)),
     getDb()
       .selectDistinct({ adapter: source.adapter, displayName: source.displayName })
       .from(source)
       .innerJoin(jobSourceLink, eq(jobSourceLink.sourceId, source.id))
+      .innerJoin(job, eq(job.id, jobSourceLink.jobId))
+      .innerJoin(match, eq(match.jobId, job.id))
+      .where(visibile)
       .orderBy(asc(source.adapter)),
     // I portali più frequenti, non tutti: gli aggregatori ne riportano decine
     // con un annuncio a testa, e una barra di filtri con settanta pastiglie non
@@ -309,7 +348,9 @@ export async function getFilterOptions() {
     getDb()
       .select({ publisher: jobSourceLink.publisher, n: count() })
       .from(jobSourceLink)
-      .where(isNotNull(jobSourceLink.publisher))
+      .innerJoin(job, eq(job.id, jobSourceLink.jobId))
+      .innerJoin(match, eq(match.jobId, job.id))
+      .where(and(visibile, isNotNull(jobSourceLink.publisher)))
       .groupBy(jobSourceLink.publisher)
       .having(sql`count(*) >= 3`)
       .orderBy(desc(count()))
@@ -332,7 +373,14 @@ export async function getCounters() {
     .innerJoin(job, eq(job.id, match.jobId))
     // Stessi criteri della tabella (whereFor), perché i numeri tornino. Le
     // candidature fanno eccezione: gli annunci con candidatura non scadono mai.
-    .where(and(gte(match.reachedStage, 1), isNotNull(match.score), sql`(${job.isActive} or ${match.status} = 'applied')`))
+    .where(
+      and(
+        gte(match.reachedStage, 1),
+        isNotNull(match.score),
+        sql`(${job.isActive} or ${match.status} = 'applied')`,
+        ne(match.status, "hidden"),
+      ),
+    )
     .groupBy(match.status);
 
   const per = Object.fromEntries(rows.map((r) => [r.status, r.n])) as Record<MatchStatus, number>;
