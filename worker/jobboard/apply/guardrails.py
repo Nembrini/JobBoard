@@ -53,9 +53,7 @@ def check_daily_cap(prepared_today: int, cap: int) -> GuardrailCheck:
     return GuardrailCheck(ok=True)
 
 
-def check_new_company(
-    prior_applications_to_company: int, *, confirmed: bool
-) -> GuardrailCheck:
+def check_new_company(prior_applications_to_company: int, *, confirmed: bool) -> GuardrailCheck:
     """La prima candidatura verso un'azienda mai vista richiede una conferma esplicita.
 
     ``confirmed`` arriva dal payload del task: la dashboard lo mette a
