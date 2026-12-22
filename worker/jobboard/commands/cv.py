@@ -51,8 +51,9 @@ def generate_command(
     from ..ai.client import get_provider
     from ..config import get_settings
     from ..cv.generate import GenerationError, generate, storage_path_for
-    from ..handlers import cv_bloccato
+    from ..handlers import cv_bloccato, salva_cv
     from ..store import load_applicant_info, load_profile
+    from ..store.llm_usage import record_cv_usage
 
     settings = get_settings()
 
@@ -106,19 +107,33 @@ def generate_command(
             settings=settings,
         )
     except GenerationError as exc:
+        with session_scope() as session:
+            record_cv_usage(session, match_id=match_id, model=settings.model_cv, usi=exc.usi)
         # Il messaggio elenca le affermazioni respinte: e' l'informazione utile,
         # perche' dice se il problema e' il modello o il profilo.
         console.print(f"\n[red]CV rifiutato dal validatore:[/] {exc}")
         raise typer.Exit(1) from exc
 
+    # Sempre, anche con --no-upload: le chiamate sono partite.
+    with session_scope() as session:
+        record_cv_usage(session, match_id=match_id, model=settings.model_cv, usi=risultato.usi)
+        # Ricontrollato come nel gestore: durante la generazione puo' essere partita.
+        bloccato = cv_bloccato(session, match_id) if upload_pdf else None
+
     _render_esito(risultato, destinazione)
+
+    if bloccato:
+        console.print(f"[red]{bloccato}.[/]")
+        raise typer.Exit(1)
 
     if upload_pdf:
         from ..store.objects import upload
 
         percorso = storage_path_for(job.id, profilo)
         upload(percorso, risultato.pdf)
-        console.print(f"[green]caricato:[/] {percorso}")
+        with session_scope() as session:
+            salva_cv(session, match_id, job, percorso, risultato)
+        console.print(f"[green]caricato:[/] {percorso} — da approvare di nuovo in dashboard.")
     else:
         console.print(
             "[yellow]--no-upload: il PDF resta solo sul disco.[/] "

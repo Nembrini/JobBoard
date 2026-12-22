@@ -33,10 +33,12 @@ from .models.enums import (
 )
 from .queue import Contesto, TaskError, handler
 from .store import load_applicant_info, load_candidate, load_profile, record_llm_usage, save_profile
+from .store.llm_usage import record_cv_usage
 from .store.objects import download, upload
 
 if TYPE_CHECKING:
     from .config import Settings
+    from .cv.generate import GeneratedCV
     from .pipeline.ingest import IngestReport
     from .pipeline.match import MatchReport
     from .sources import HttpClient
@@ -204,21 +206,16 @@ def run_pipeline(ctx: Contesto) -> dict[str, Any]:
     try:
         with session_scope() as session:
             valutazione = run_matching(
-                session, rescore=rescore, dry_run=False, progress=fascia(ctx.avanza, 57, 100)
+                session,
+                rescore=rescore,
+                dry_run=False,
+                progress=fascia(ctx.avanza, 57, 100),
+                batch_id=raccolta.batch_id,
             )
             notifiche = load_notification_settings(
                 session,
                 default_threshold=settings.match_threshold,
                 default_hour=settings.daily_run_hour,
-            )
-            record_llm_usage(
-                session,
-                purpose=LlmUsagePurpose.MATCH_SCORING,
-                model=settings.model_scoring,
-                calls=valutazione.llm_calls,
-                input_tokens=valutazione.input_tokens,
-                output_tokens=valutazione.output_tokens,
-                batch_id=raccolta.batch_id,
             )
     except MatchingError as exc:
         # Manca il profilo o non e' stato confermato. Il messaggio e' gia'
@@ -463,20 +460,14 @@ def generate_cv(ctx: Contesto) -> dict[str, Any]:
         # dallo stesso annuncio. Se il modello ha inventato tre volte di fila
         # sapendo cosa aveva sbagliato, a cambiare deve essere il profilo o il
         # prompt, non il numero di tentativi.
+        with session_scope() as session:
+            record_cv_usage(session, match_id=match_id, model=settings.model_cv, usi=exc.usi)
         raise TaskError(str(exc), definitivo=True) from exc
 
     # Il consumo si registra prima di caricare: le chiamate sono gia' state fatte,
     # anche se da qui in poi il documento non arriva da nessuna parte.
     with session_scope() as session:
-        record_llm_usage(
-            session,
-            purpose=LlmUsagePurpose.CV_TAILOR,
-            model=settings.model_cv,
-            calls=risultato.llm_calls,
-            input_tokens=risultato.input_tokens,
-            output_tokens=risultato.output_tokens,
-            reference_id=match_id,
-        )
+        record_cv_usage(session, match_id=match_id, model=settings.model_cv, usi=risultato.usi)
         # Ricontrollato: fra la prima lettura e qui sono passati minuti, e il
         # caricamento sovrascrive il PDF che nel frattempo puo' essere partito.
         bloccato = cv_bloccato(session, match_id)
@@ -489,32 +480,7 @@ def generate_cv(ctx: Contesto) -> dict[str, Any]:
 
     ctx.avanza(95, "salvo")
     with session_scope() as session:
-        candidatura = _application_per(session, match_id, job)
-        candidatura.cv_storage_path = percorso_remoto[:512]
-        candidatura.cv_payload = risultato.cv.model_dump()
-        candidatura.cv_language = risultato.lingua[:5]
-        candidatura.cv_fit_iterations = risultato.fit.compressioni
-        candidatura.error = None
-        if candidatura.status in _CV_RIGENERABILE:
-            # Anche da "approvata" e da "form aperto": l'approvazione valeva per
-            # il documento di prima, e questo non l'ha ancora letto nessuno.
-            candidatura.status = ApplicationStatus.CV_READY
-        session.flush()
-
-        session.add(
-            ApplicationEvent(
-                application_id=candidatura.id,
-                event_type=ApplicationEventType.CV_GENERATED,
-                occurred_at=utcnow(),
-                note=f"{risultato.pagine} pagina/e, {risultato.lingua}",
-                payload={
-                    "tentativi": risultato.tentativi,
-                    "compressioni": risultato.fit.compressioni,
-                    "densita_pt": risultato.fit.densita.punto,
-                    "llm_calls": risultato.llm_calls,
-                },
-            )
-        )
+        salva_cv(session, match_id, job, percorso_remoto, risultato)
 
     log.info(
         "CV per il match %d: %d pagine, %d tentativi, %d chiamate",
@@ -539,6 +505,43 @@ def generate_cv(ctx: Contesto) -> dict[str, Any]:
         # Detto qui perche' finisce in `task.result` e la dashboard lo mostra.
         "next": "Rivedi il CV nella pagina dell'annuncio, poi approvalo.",
     }
+
+
+def salva_cv(
+    session: Session, match_id: int, job: Job, percorso_remoto: str, risultato: GeneratedCV
+) -> None:
+    """La riga ``application`` di un CV appena caricato nel bucket.
+
+    Una scrittura sola per la dashboard e per ``jb cv generate --upload``: sostituire il
+    PDF senza toccare la riga lasciava valida un'approvazione data su un altro documento,
+    perche' la dashboard la confronta con ``updated_at``.
+    """
+    candidatura = _application_per(session, match_id, job)
+    candidatura.cv_storage_path = percorso_remoto[:512]
+    candidatura.cv_payload = risultato.cv.model_dump()
+    candidatura.cv_language = risultato.lingua[:5]
+    candidatura.cv_fit_iterations = risultato.fit.compressioni
+    candidatura.error = None
+    if candidatura.status in _CV_RIGENERABILE:
+        # Anche da "approvata" e da "form aperto": l'approvazione valeva per
+        # il documento di prima, e questo non l'ha ancora letto nessuno.
+        candidatura.status = ApplicationStatus.CV_READY
+    session.flush()
+
+    session.add(
+        ApplicationEvent(
+            application_id=candidatura.id,
+            event_type=ApplicationEventType.CV_GENERATED,
+            occurred_at=utcnow(),
+            note=f"{risultato.pagine} pagina/e, {risultato.lingua}",
+            payload={
+                "tentativi": risultato.tentativi,
+                "compressioni": risultato.fit.compressioni,
+                "densita_pt": risultato.fit.densita.punto,
+                "llm_calls": risultato.llm_calls,
+            },
+        )
+    )
 
 
 #: Gli stati da cui una candidatura si prepara, e gli unici che la preparazione
