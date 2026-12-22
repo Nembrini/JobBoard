@@ -1154,6 +1154,11 @@ def run_email_check(
                         payload=payload,
                     )
                 )
+                if classe is not EmailClass.OTHER:
+                    # Il silenzio e' finito: la data in dashboard parlava di quello, e
+                    # finche' resta non se ne segnala un altro. Anche se la mail e'
+                    # dubbia: meglio un promemoria in ritardo di uno falso.
+                    riga.follow_up_due_at = None
                 precedente = riga.status
                 if certa:
                     riga.status = next_status(riga.status, classe)
@@ -1186,18 +1191,6 @@ def run_email_check(
                 controllate.append((riga, job_di[riga.id]))
 
         promemoria_dovuti = find_due(controllate, tracking=tracking, now=ora)
-        for dovuto in promemoria_dovuti:
-            riga = session.get(Application, dovuto.application_id)
-            if riga is not None:
-                riga.follow_up_due_at = ora
-                session.add(
-                    ApplicationEvent(
-                        application_id=riga.id,
-                        event_type=ApplicationEventType.FOLLOW_UP_DUE,
-                        occurred_at=ora,
-                        note=f"{dovuto.days_silent} giorni senza risposta",
-                    )
-                )
 
     promemoria_inviati = 0
     errore_promemoria: str | None = None
@@ -1208,6 +1201,24 @@ def run_email_check(
         except Exception as exc:
             errore_promemoria = _errore_leggibile(exc)
             log.warning("promemoria di follow-up non inviato: %s", exc, exc_info=True)
+
+    if promemoria_inviati:
+        # Solo dopo l'invio: segnate prima, con l'SMTP giu' risultavano gia'
+        # sollecitate e il promemoria non partiva piu'. Cosi' ci riprova il
+        # prossimo controllo.
+        with session_scope() as session:
+            for dovuto in promemoria_dovuti:
+                riga = session.get(Application, dovuto.application_id)
+                if riga is not None:
+                    riga.follow_up_due_at = ora
+                    session.add(
+                        ApplicationEvent(
+                            application_id=riga.id,
+                            event_type=ApplicationEventType.FOLLOW_UP_DUE,
+                            occurred_at=ora,
+                            note=f"{dovuto.days_silent} giorni senza risposta",
+                        )
+                    )
 
     log.info(
         "controllo email: %d candidature, %d mail nuove (%d dubbie), %d cambi di stato, "

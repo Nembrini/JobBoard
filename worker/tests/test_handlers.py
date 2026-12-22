@@ -341,6 +341,96 @@ def test_una_mail_rifiutata_dal_modello_non_ferma_le_altre(
     assert seconda.status is _STATO.REJECTED
 
 
+# --- run_email_check: il promemoria --------------------------------------------------------
+
+
+@pytest.fixture
+def promemoria(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Le mail di promemoria spedite, al posto dell'SMTP."""
+    spedite: list[str] = []
+    monkeypatch.setattr(
+        "jobboard.tracking.followup.send_html_email", lambda *a, **k: spedite.append(k["text"])
+    )
+    return spedite
+
+
+def _classifica(monkeypatch: pytest.MonkeyPatch, classe: EmailClass) -> None:
+    monkeypatch.setattr(
+        "jobboard.tracking.classifier.classify",
+        lambda *a, **k: LLMResult(
+            EmailClassification(classification=classe, summary="..."), LLMUsage("finto", 1, 1)
+        ),
+    )
+
+
+def test_un_silenzio_si_segnala_una_volta_sola(
+    banca: _Banca, casella: _Casella, modello: _Modello, impostazioni: Settings, promemoria: Any
+) -> None:
+    riga = banca.candidatura(1, submitted_at=_ADESSO - dt.timedelta(days=30))
+    handlers.run_email_check(impostazioni)
+    assert riga.follow_up_due_at is not None
+    handlers.run_email_check(impostazioni)
+    assert len(promemoria) == 1
+    assert len(banca.eventi(ApplicationEventType.FOLLOW_UP_DUE)) == 1
+
+
+@pytest.mark.parametrize(
+    ("classe", "azzerato"),
+    [
+        (EmailClass.ACK, True),
+        (EmailClass.INTERVIEW, True),
+        (EmailClass.REQUEST_INFO, True),
+        (EmailClass.REJECTION, True),
+        (EmailClass.OTHER, False),
+    ],
+)
+def test_una_risposta_azzera_il_promemoria_una_newsletter_no(
+    classe: EmailClass,
+    azzerato: bool,
+    banca: _Banca,
+    casella: _Casella,
+    modello: _Modello,
+    impostazioni: Settings,
+    promemoria: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """E non ne parte uno nuovo: l'azienda ha scritto oggi, non trenta giorni fa."""
+    riga = banca.candidatura(
+        1,
+        submitted_at=_ADESSO - dt.timedelta(days=30),
+        follow_up_due_at=_ADESSO - dt.timedelta(days=5),
+    )
+    casella.arriva("1", "hr@acme.com")
+    _classifica(monkeypatch, classe)
+    handlers.run_email_check(impostazioni)
+    assert (riga.follow_up_due_at is None) is azzerato
+    assert promemoria == []
+
+
+def test_un_promemoria_non_partito_si_ritenta_al_controllo_dopo(
+    banca: _Banca,
+    casella: _Casella,
+    modello: _Modello,
+    impostazioni: Settings,
+    promemoria: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    riga = banca.candidatura(1, submitted_at=_ADESSO - dt.timedelta(days=30))
+
+    def giu(*args: Any, **kwargs: Any) -> None:
+        raise mailer.MailError("SMTP non raggiungibile")
+
+    with monkeypatch.context() as guasto:
+        guasto.setattr("jobboard.tracking.followup.send_html_email", giu)
+        esito = handlers.run_email_check(impostazioni)
+    assert "SMTP" in esito["promemoria_errore"]
+    assert banca.eventi(ApplicationEventType.FOLLOW_UP_DUE) == []
+
+    assert handlers.run_email_check(impostazioni)["promemoria_inviati"] == 1
+    assert len(promemoria) == 1
+    assert riga.follow_up_due_at is not None
+
+
 # --- run_email_check: a quale candidatura appartiene la mail -------------------------------
 
 

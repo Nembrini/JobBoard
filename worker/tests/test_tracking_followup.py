@@ -13,8 +13,8 @@ import pytest
 from pydantic import SecretStr
 
 from jobboard.config import Settings
-from jobboard.models import Application, Job
-from jobboard.models.enums import ApplicationStatus
+from jobboard.models import Application, ApplicationEvent, Job
+from jobboard.models.enums import ApplicationEventType, ApplicationStatus
 from jobboard.tracking.followup import (
     DueApplication,
     build_followup_email,
@@ -75,6 +75,48 @@ def test_gia_segnalata_non_si_ripete() -> None:
 def test_senza_submitted_at_non_e_mai_dovuta() -> None:
     app = _application(submitted_at=None)
     assert find_due([(app, _job())], tracking=_TRACKING, now=_ORA) == []
+
+
+def _evento(tipo: ApplicationEventType, giorni_fa: int, **payload: Any) -> ApplicationEvent:
+    return ApplicationEvent(
+        event_type=tipo, occurred_at=_ORA - dt.timedelta(days=giorni_fa), payload=payload
+    )
+
+
+_MAIL = ApplicationEventType.EMAIL_RECEIVED
+
+
+@pytest.mark.parametrize(
+    ("evento", "giorni"),
+    [
+        (_evento(_MAIL, 2, classification="ack"), None),
+        (_evento(_MAIL, 9, classification="interview"), 9),
+        # Forse riguarda un'altra candidatura, ma «nessuna risposta» sarebbe falso.
+        (_evento(_MAIL, 2, classification="ack", uncertain=True), None),
+        # Una newsletter non e' una risposta: ogni settimana rinvierebbe per sempre.
+        (_evento(_MAIL, 2, classification="other"), 30),
+        # Il colloquio fissato al telefono e segnato in dashboard.
+        (_evento(ApplicationEventType.STATUS_CHANGED, 2, manual=True), None),
+        # Scritto dal worker insieme alla mail: la data che conta e' quella della mail.
+        (_evento(ApplicationEventType.STATUS_CHANGED, 2), 30),
+    ],
+)
+def test_il_silenzio_si_misura_dall_ultimo_contatto(
+    evento: ApplicationEvent, giorni: int | None
+) -> None:
+    app = _application(submitted_at=_ORA - dt.timedelta(days=30), events=[evento])
+    dovute = find_due([(app, _job())], tracking=_TRACKING, now=_ORA)
+    assert [d.days_silent for d in dovute] == ([] if giorni is None else [giorni])
+
+
+def test_un_nuovo_silenzio_dopo_una_risposta_si_segnala_di_nuovo() -> None:
+    """La data rimasta da prima della risposta parla del silenzio precedente."""
+    app = _application(
+        submitted_at=_ORA - dt.timedelta(days=30),
+        follow_up_due_at=_ORA - dt.timedelta(days=20),
+        events=[_evento(_MAIL, 10, classification="ack")],
+    )
+    assert len(find_due([(app, _job())], tracking=_TRACKING, now=_ORA)) == 1
 
 
 # --- build_followup_email -------------------------------------------------------------

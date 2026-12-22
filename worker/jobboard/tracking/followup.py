@@ -1,7 +1,9 @@
 """Promemoria di follow-up dopo N giorni di silenzio (Fase 9.4).
 
-**Il silenzio si misura da quando la candidatura è partita davvero**
-(``application.submitted_at``), non da quando il worker ha controllato la
+**Il silenzio si misura dall'ultimo contatto** (:func:`ultimo_contatto`):
+l'invio (``application.submitted_at``), poi ogni risposta dell'azienda. Contarlo
+sempre dall'invio faceva partire «30 giorni senza risposta» il giorno dopo
+un colloquio. Non c'entra invece quando il worker ha controllato la
 posta l'ultima volta. ``last_email_checked_at`` esiste per un motivo diverso —
 è la finestra ``SINCE`` della prossima ricerca IMAP, in ``imap_reader`` — e
 usarlo anche qui azzererebbe il conteggio a ogni controllo, che con un
@@ -9,8 +11,8 @@ controllo al giorno vorrebbe dire non superare mai la soglia.
 
 **Un solo promemoria per silenzio, non uno al giorno.** Una volta che
 ``follow_up_due_at`` è scritto, la stessa candidatura non ricompare in
-:func:`find_due` finché qualcosa non lo azzera — una risposta vera la sposta
-fuori da :data:`WAITING_STATUSES`, o un intervento a mano dalla pagina
+:func:`find_due` fino al contatto successivo: una risposta vera, che azzera
+anche la data, o uno stato cambiato a mano dalla pagina
 Candidature. Un promemoria ripetuto ogni giorno per la stessa attesa
 insegnerebbe a ignorarlo, lo stesso principio del digest della Fase 8.3.
 """
@@ -24,7 +26,7 @@ from html import escape
 
 from ..config import Settings
 from ..models import Application, Job
-from ..models.enums import ApplicationStatus
+from ..models.enums import ApplicationEventType, ApplicationStatus, EmailClass
 from ..notify.mailer import send_html_email
 from .settings import TrackingSettings
 
@@ -50,30 +52,55 @@ class DueApplication:
     days_silent: int
 
 
+def ultimo_contatto(candidatura: Application) -> dt.datetime | None:
+    """Da quando dura il silenzio, o ``None`` se non è mai partita.
+
+    Contano le mail dell'azienda, anche quelle di abbinamento incerto: dire
+    «nessuna risposta» con una risposta forse in casella è peggio che dirlo qualche
+    giorno dopo. Non contano quelle classificate ``other``: una newsletter
+    settimanale rinvierebbe il promemoria per sempre. Conta uno stato cambiato a
+    mano, che è come si registra una telefonata.
+    """
+    if candidatura.submitted_at is None:
+        return None
+    contatti = [candidatura.submitted_at]
+    for evento in candidatura.events:
+        payload = evento.payload or {}
+        if evento.event_type == ApplicationEventType.EMAIL_RECEIVED:
+            conta = payload.get("classification") != EmailClass.OTHER.value
+        else:
+            conta = evento.event_type == ApplicationEventType.STATUS_CHANGED and bool(
+                payload.get("manual")
+            )
+        if conta:
+            contatti.append(evento.occurred_at)
+    return max(contatti)
+
+
 def find_due(
     applications: list[tuple[Application, Job]], *, tracking: TrackingSettings, now: dt.datetime
 ) -> list[DueApplication]:
     """Le candidature da segnare oggi come ``follow_up_due_at``.
 
-    Puro: non tocca il database, non spedisce niente. Il chiamante
-    (``handlers.check_email``) scrive la colonna e l'evento sulle righe che
-    tornano da qui, nella stessa transazione in cui ha già in mano gli
-    oggetti — la stessa separazione fra calcolo e persistenza di
-    ``notify.digest.build_digest``.
+    Puro: non scrive e non spedisce niente. Il chiamante
+    (``handlers.run_email_check``) scrive la colonna e l'evento delle candidature
+    che tornano da qui, dopo che la mail è partita — la stessa separazione fra
+    calcolo e persistenza di ``notify.digest.build_digest``.
     """
     soglia = dt.timedelta(days=tracking.follow_up_after_days)
     dovute: list[DueApplication] = []
     for candidatura, job in applications:
         if candidatura.status not in WAITING_STATUSES:
             continue
-        if candidatura.follow_up_due_at is not None:
-            # Già segnalata per questo silenzio: aspetta che qualcosa la
-            # sblocchi (una risposta vera, o un intervento a mano) prima di
-            # segnalarla una seconda volta.
+        contatto = ultimo_contatto(candidatura)
+        if contatto is None:  # pragma: no cover - lo stato lo implica gia'
             continue
-        if candidatura.submitted_at is None:  # pragma: no cover - lo stato lo implica gia'
+        segnalata = candidatura.follow_up_due_at
+        if segnalata is not None and segnalata >= contatto:
+            # Già segnalata per questo silenzio. Una data precedente all'ultimo
+            # contatto parla invece del silenzio di prima.
             continue
-        silenzio = now - candidatura.submitted_at
+        silenzio = now - contatto
         if silenzio < soglia:
             continue
         dovute.append(
