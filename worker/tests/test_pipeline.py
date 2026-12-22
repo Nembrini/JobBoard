@@ -302,6 +302,64 @@ def test_salary_from_free_text(
     assert risultato.period is periodo
 
 
+@pytest.mark.parametrize(
+    ("testo", "minimo", "massimo", "valuta", "periodo"),
+    [
+        ("€30-35k", 30000, 35000, "EUR", SalaryPeriod.YEARLY),
+        ("$120-150k", 120000, 150000, "USD", SalaryPeriod.YEARLY),
+        ("€30k-€35k", 30000, 35000, "EUR", SalaryPeriod.YEARLY),
+        ("da 30 a 35k €", 30000, 35000, "EUR", SalaryPeriod.YEARLY),
+        ("30 000 €", 30000, None, "EUR", SalaryPeriod.YEARLY),
+        ("30\u00a0000 - 35\u202f000 €", 30000, 35000, "EUR", SalaryPeriod.YEARLY),
+        ("£300–£400 a day", 300, 400, "GBP", SalaryPeriod.DAILY),  # noqa: RUF001
+        ("RAL 30-35k", 30000, 35000, None, SalaryPeriod.YEARLY),
+        ("RAL 30.000 - 35.000 €", 30000, 35000, "EUR", SalaryPeriod.YEARLY),
+        ("$20 an hour", 20, None, "USD", SalaryPeriod.HOURLY),
+        ("CHF 120'000", 120000, None, "CHF", SalaryPeriod.YEARLY),
+        ("RAL 35k in 14 mensilità", 35000, None, None, SalaryPeriod.YEARLY),
+        ("14 mensilità, RAL 35k €", 35000, None, "EUR", SalaryPeriod.YEARLY),
+        ("1.800 € x 14 mensilità", 1800, None, "EUR", SalaryPeriod.MONTHLY),
+        # Il "k" del secondo numero non riguarda il primo se non è una forbice.
+        ("€800-1k al mese", 800, 1000, "EUR", SalaryPeriod.MONTHLY),
+    ],
+)
+def test_forbici_migliaia_e_paghe_giornaliere(
+    testo: str,
+    minimo: int,
+    massimo: int | None,
+    valuta: str | None,
+    periodo: SalaryPeriod,
+) -> None:
+    risultato = sal.parse(testo)
+    assert (risultato.min, risultato.max) == (minimo, massimo)
+    assert risultato.currency == valuta
+    assert risultato.period is periodo
+
+
+@pytest.mark.parametrize(
+    "testo",
+    [
+        "€35.000 l'ora",  # nessuno guadagna 35.000 euro l'ora
+        "€30-35000 / hour",
+        "€3471234567",  # un numero di telefono: non entra nemmeno in un intero
+        "livello 4, RAL 35k €",  # non è una forbice: mai 4.000 - 35.000
+    ],
+)
+def test_un_importo_impossibile_resta_non_dichiarato(testo: str) -> None:
+    assert sal.parse(testo, default_currency="EUR") == sal.NOT_STATED
+
+
+def test_il_periodo_dichiarato_dalla_fonte_arriva_al_testo() -> None:
+    """ "350 - 450" da solo sembra una paga oraria: la fonte dice che è al giorno."""
+    risultato = _normalized(salary_text="£350 - £450", salary_period=SalaryPeriod.DAILY).salary
+    assert (risultato.min, risultato.period) == (350, SalaryPeriod.DAILY)
+
+
+def test_il_periodo_scritto_nel_testo_vale_piu_di_quello_della_fonte() -> None:
+    risultato = _normalized(salary_text="$50 an hour", salary_period=SalaryPeriod.YEARLY).salary
+    assert risultato.period is SalaryPeriod.HOURLY
+
+
 def test_thousands_separator_is_read_by_position_not_by_language() -> None:
     """ "€30.000" vale trentamila in italiano e trenta in inglese.
 

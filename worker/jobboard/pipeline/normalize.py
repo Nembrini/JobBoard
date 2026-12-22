@@ -477,7 +477,7 @@ def _salary(job: RawJob) -> salary_mod.Salary:
         return strutturata
     if job.salary_text:
         valuta = _CURRENCY_BY_COUNTRY.get((job.country or "").upper())
-        return salary_mod.parse(job.salary_text, default_currency=valuta)
+        return salary_mod.parse(job.salary_text, default_currency=valuta, period=job.salary_period)
     return salary_mod.NOT_STATED
 
 
