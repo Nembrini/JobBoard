@@ -14,6 +14,8 @@ run notturna.
 from __future__ import annotations
 
 import datetime as dt
+import itertools
+import math
 
 import httpx
 import pytest
@@ -323,3 +325,30 @@ def test_la_ricerca_nomina_la_citta() -> None:
 def test_i_ritentativi_consumano_il_budget(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("time.sleep", lambda _: None)
     assert len(_interroga(SearchQuery(PAROLE, PAESI), [503, 503])) == 6
+
+
+@pytest.mark.parametrize(("paesi", "budget"), [(PAESI, 6), (("it",), 1)])
+@pytest.mark.parametrize(
+    ("quante_parole", "quante_citta"), list(itertools.product(range(1, 7), repeat=2))
+)
+def test_ogni_parola_viene_cercata_in_ogni_citta(
+    quante_parole: int, quante_citta: int, paesi: tuple[str, ...], budget: int
+) -> None:
+    """Con 6 parole e 3 citta' "software developer" si cercava solo a Milano.
+
+    N = parole x citta + mcm(parole, citta) giorni bastano anche con una sola
+    ricerca locale al giorno: ogni giro di mcm ricerche copre coppie nuove, e il
+    giro dopo le copre tutte spostate di una citta'.
+    """
+    parole, citta = PAROLE[:quante_parole], tuple("ABCDEF"[:quante_citta])
+    giorni = quante_parole * quante_citta + math.lcm(quante_parole, quante_citta)
+    for partenza in (0, 1, 17, 100):
+        viste = {
+            (parola, dove)
+            for n in range(partenza, partenza + giorni)
+            for parola, _, dove in ricerche_del_giorno(
+                parole, paesi, budget, OGGI + dt.timedelta(days=n), citta
+            )
+            if dove
+        }
+        assert viste == set(itertools.product(parole, citta))

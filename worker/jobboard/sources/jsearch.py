@@ -114,9 +114,13 @@ def ricerche_del_giorno(
     # trova i remoti italiani.
     locali = _giro(parole, giorno, round(in_italia * 3 / 4)) if citta else []
     nazionali = _giro(parole, giorno + len(locali), in_italia - len(locali))
-    piano: list[Ricerca] = [
-        (p, "it", citta[(giorno + i) % len(citta)]) for i, p in enumerate(locali)
-    ]
+    # Come per l'estero piu' sotto: a ogni giro completo la citta' slitta di uno,
+    # altrimenti con sei parole e tre province "software developer" si cercava solo a
+    # Milano, tutto l'anno.
+    piano: list[Ricerca] = []
+    for i, p in enumerate(locali):
+        k = giorno + i
+        piano.append((p, "it", citta[(k + k // math.lcm(len(parole), len(citta))) % len(citta)]))
     piano += [(p, "it", None) for p in nazionali]
 
     # All'estero le parole italiane non trovano niente: ruotano solo in Italia.
