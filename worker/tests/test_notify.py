@@ -57,7 +57,14 @@ def _report(scored: list[Scored], new_ids: set[int]) -> MatchReport:
     report = MatchReport(criteria=MatchCriteria())
     report.scored = scored
     report.new_job_ids = new_ids
+    report.match_ids = {s.job.id: _match_id(s.job.id) for s in scored}
     return report
+
+
+def _match_id(job_id: int) -> int:
+    """Volutamente diverso dall'id dell'annuncio: con id uguali il test passava
+    anche quando il link portava all'annuncio sbagliato."""
+    return job_id + 500
 
 
 # --- build_digest -----------------------------------------------------------------
@@ -82,8 +89,10 @@ def test_un_nuovo_sopra_soglia_produce_il_digest_ordinato_per_punteggio() -> Non
     assert digest.count == 2
     # Il piu' alto per primo: e' quello che vale la pena leggere per primo.
     assert digest.text.index("90%") < digest.text.index("70%")
-    assert "https://x/annuncio/2" in digest.html
-    assert "https://x/annuncio/1" in digest.html
+    # `/annuncio/[id]` vuole l'id del match, non quello dell'annuncio.
+    for corpo in (digest.html, digest.text):
+        assert "https://x/annuncio/502" in corpo
+        assert "https://x/annuncio/501" in corpo
 
 
 def test_gia_esistenti_non_ripetono_la_notifica() -> None:
@@ -92,8 +101,8 @@ def test_gia_esistenti_non_ripetono_la_notifica() -> None:
     digest = build_digest(report, NotificationSettings(enabled=True, threshold=65), "https://x")
     assert digest is not None
     assert digest.count == 1
-    assert "annuncio/2" in digest.html
-    assert "annuncio/1" not in digest.html
+    assert "annuncio/502" in digest.html
+    assert "annuncio/501" not in digest.html
 
 
 def test_titolo_html_escaped() -> None:

@@ -13,7 +13,8 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
-from pydantic import BaseModel
+import httpx
+from pydantic import BaseModel, ValidationError
 from tenacity import (
     RetryCallState,
     retry,
@@ -40,7 +41,13 @@ T = TypeVar("T", bound=BaseModel)
 
 
 class LLMError(RuntimeError):
-    """Errore non recuperabile: chiave sbagliata, modello inesistente, prompt rifiutato."""
+    """Errore non recuperabile: chiave sbagliata, prompt rifiutato, risposta malformata.
+
+    E' l'unica famiglia di errori che esce da questo modulo: chi chiama cattura
+    questa e basta. Un ``ValidationError`` o un errore di rete lasciati passare
+    com'erano fermano una run intera dello Stadio 2, che sa saltare
+    un annuncio solo davanti a un ``LLMError``.
+    """
 
 
 class LLMTemporaryError(LLMError):
@@ -140,6 +147,12 @@ def _log_prima_di_riprovare(stato: RetryCallState) -> None:
     )
 
 
+#: Attesa massima per una risposta, in millisecondi (l'unita' di google-genai).
+#: Senza, l'SDK aspetta per sempre: una connessione muta ferma il worker senza un
+#: errore ne' una riga di log. Due minuti perche' la risposta non e' in streaming,
+#: quindi il primo byte arriva solo a generazione finita, e un CV intero e' lungo.
+_TIMEOUT_MS = 120_000
+
 #: Ritenta solo gli errori transitori, con attesa crescente. Cinque tentativi
 #: distribuiti su ~30 secondi: sufficiente per un picco di carico, non tanto da
 #: bloccare la pipeline se il servizio e' davvero giu'.
@@ -158,9 +171,13 @@ class GeminiProvider(LLMProvider):
     def __init__(self, settings: Settings) -> None:
         super().__init__(settings)
         from google import genai
+        from google.genai import types
 
         settings.require("gemini_api_key")
-        self._client = genai.Client(api_key=settings.gemini_api_key.get_secret_value())
+        self._client = genai.Client(
+            api_key=settings.gemini_api_key.get_secret_value(),
+            http_options=types.HttpOptions(timeout=_TIMEOUT_MS),
+        )
 
     # -- interfaccia ---------------------------------------------------------
 
@@ -198,11 +215,15 @@ class GeminiProvider(LLMProvider):
             return LLMResult(parsed, self._usage(response, used))
 
         # Il parsing lato SDK non e' garantito: si ricade sul JSON grezzo, cosi'
-        # un fallimento diventa un ValidationError leggibile e non un None.
+        # un fallimento diventa un errore leggibile e non un None.
         raw = (response.text or "").strip()
         if not raw:
             raise LLMError(f"{used} non ha prodotto output strutturato")
-        return LLMResult(schema.model_validate_json(raw), self._usage(response, used))
+        try:
+            value = schema.model_validate_json(raw)
+        except ValidationError as exc:
+            raise LLMError(f"{used} ha prodotto una risposta non valida: {exc}") from exc
+        return LLMResult(value, self._usage(response, used))
 
     @_retry
     def generate_json(
@@ -259,6 +280,8 @@ class GeminiProvider(LLMProvider):
             if getattr(exc, "code", None) == 429:
                 raise LLMTemporaryError(f"{model}: quota esaurita, riprovo") from exc
             raise LLMError(f"{model}: {exc}") from exc
+        except httpx.TransportError as exc:  # rete caduta o timeout: l'SDK non li traduce
+            raise LLMTemporaryError(f"{model}: {type(exc).__name__}: {exc}") from exc
 
     @staticmethod
     def _usage(response: Any, model: str) -> LLMUsage:

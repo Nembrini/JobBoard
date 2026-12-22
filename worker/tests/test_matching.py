@@ -9,14 +9,24 @@ ragione per cui esiste :func:`make_job`.
 from __future__ import annotations
 
 import datetime as dt
+import json
+from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import numpy as np
 import pytest
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 
 from jobboard.ai import rubric
-from jobboard.ai.client import LLMResult, LLMUsage
+from jobboard.ai.client import (
+    GeminiProvider,
+    LLMError,
+    LLMProvider,
+    LLMResult,
+    LLMTemporaryError,
+    LLMUsage,
+)
 from jobboard.ai.rubric import (
     NEUTRAL,
     RUBRIC_WEIGHTS,
@@ -26,14 +36,25 @@ from jobboard.ai.rubric import (
     neutralize_unknowable,
     weighted_total,
 )
-from jobboard.models import Job
+from jobboard.config import Settings
+from jobboard.models import Job, JobRequirements, Match
 from jobboard.models.enums import AtsType, ContractType, SalaryPeriod, Seniority, WorkMode
 from jobboard.pipeline import criteria as criteria_mod
+from jobboard.pipeline import match as match_mod
 from jobboard.pipeline import rank as rank_mod
 from jobboard.pipeline.bm25 import Bm25, ngrams, tokenize
 from jobboard.pipeline.criteria import MatchCriteria, derive_seniority, experience_months
-from jobboard.pipeline.filters import apply_filters
-from jobboard.pipeline.match import Scored, _new_scored_ids, _row, _write_stage1, select_finalists
+from jobboard.pipeline.filters import FilterResult, Rejection, apply_filters
+from jobboard.pipeline.match import (
+    MatchReport,
+    Scored,
+    _new_scored_ids,
+    _row,
+    _run_stage2,
+    _write_stage1,
+    persist,
+    select_finalists,
+)
 from jobboard.pipeline.rank import Ranked
 from jobboard.schemas import (
     Bullet,
@@ -725,6 +746,63 @@ def test_requirement_fields_turn_languages_into_a_mapping() -> None:
     assert campi["languages_required"] == {"de": "B2", "en": "C1"}
 
 
+def test_remote_policy_entra_nella_sua_colonna() -> None:
+    """Il modello scrive quanto vuole, la colonna no: un testo piu' lungo farebbe
+    fallire il salvataggio di tutti gli annunci della stessa transazione."""
+    lunghezza = JobRequirements.__table__.c.remote_policy.type.length
+    campi = _assessment(remote_policy="x" * 1000).requirement_fields()
+    assert campi["remote_policy"] == "x" * lunghezza
+    assert _assessment(remote_policy=None).requirement_fields()["remote_policy"] is None
+
+
+def test_un_elenco_null_e_anni_con_la_virgola_non_buttano_la_valutazione() -> None:
+    valutazione = _assessment(must_have=None, gaps=None, min_years_experience=1.5)
+    assert valutazione.must_have == []
+    assert valutazione.gaps == []
+    assert valutazione.min_years_experience == 1
+
+
+# --- errori del provider --------------------------------------------------------
+
+
+def _gemini(*testi: str) -> GeminiProvider:
+    """Il provider vero con un client finto: risponde i testi dati, in ordine."""
+    provider = GeminiProvider(Settings(gemini_api_key=SecretStr("finta")))
+    risposte = iter(testi)
+    provider._client = SimpleNamespace(  # type: ignore[assignment]
+        models=SimpleNamespace(
+            generate_content=lambda **_: SimpleNamespace(
+                text=next(risposte), parsed=None, usage_metadata=None
+            )
+        )
+    )
+    return provider
+
+
+def test_un_json_troncato_e_un_llmerror() -> None:
+    with pytest.raises(LLMError) as info:
+        _gemini('{"must_have": ["Ja').generate_structured("x", JobAssessment)
+    # Non transitorio: a temperatura zero la stessa domanda ha la stessa risposta.
+    assert not isinstance(info.value, LLMTemporaryError)
+
+
+def test_la_rete_muta_scade_e_viene_ritentata(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Passa dall'SDK vero: senza un timeout esplicito google-genai aspetta per sempre."""
+    scadenze: list[Any] = []
+
+    def _muta(self: httpx.Client, request: httpx.Request, **_: Any) -> httpx.Response:
+        scadenze.append(request.extensions["timeout"]["read"])
+        raise httpx.ReadTimeout("nessuna risposta", request=request)
+
+    monkeypatch.setattr(httpx.Client, "send", _muta)
+    monkeypatch.setattr("tenacity.nap.time.sleep", lambda _: None)
+    provider = GeminiProvider(Settings(gemini_api_key=SecretStr("finta")))
+    with pytest.raises(LLMTemporaryError):
+        provider.generate_structured("x", JobAssessment)
+    assert len(scadenze) == 5
+    assert all(scadenze)
+
+
 def test_no_control_characters_in_the_source() -> None:
     """Guardia contro il bug che ha già ucciso trenta regex in questo progetto.
 
@@ -784,26 +862,124 @@ def test_a_new_match_row_is_usable_before_the_flush() -> None:
     assert nuova.hybrid_score == 0.8
 
 
-def test_new_scored_ids_esclude_chi_aveva_gia_un_match() -> None:
+def _scored(job_id: int, score: int = 80) -> Scored:
+    return Scored(ranked=_ranked(job_id)[0], assessment=_assessment(), score=score, model="test")
+
+
+def test_new_scored_ids_esclude_chi_aveva_gia_un_punteggio() -> None:
     """Il digest della Fase 8.3 segnala un annuncio una volta sola.
 
     Senza questa distinzione un ``--rescore``, che ripassa dalla rubrica anche
     gli annunci gia' visti, manderebbe una seconda notifica identica alla prima.
     """
-    scored = [
-        Scored(
-            ranked=Ranked(job=make_job(id=1), semantic=0.9, keyword=1.0, hybrid=0.8),
-            assessment=None,  # type: ignore[arg-type]
-            score=80,
-            model="test",
-        ),
-        Scored(
-            ranked=Ranked(job=make_job(id=2), semantic=0.9, keyword=1.0, hybrid=0.8),
-            assessment=None,  # type: ignore[arg-type]
-            score=70,
-            model="test",
-        ),
-    ]
-    assert _new_scored_ids(scored, pre_existing_ids={1}) == {2}
-    assert _new_scored_ids(scored, pre_existing_ids=set()) == {1, 2}
-    assert _new_scored_ids(scored, pre_existing_ids={1, 2}) == set()
+    scored = [_scored(1), _scored(2)]
+    assert _new_scored_ids(scored, already_scored_ids={1}) == {2}
+    assert _new_scored_ids(scored, already_scored_ids=set()) == {1, 2}
+    assert _new_scored_ids(scored, already_scored_ids={1, 2}) == set()
+
+
+class _FakeDb(_FakeSession):
+    """Tiene le righe fra una run e l'altra, con id diversi da quelli degli annunci."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.salvati: set[int] = set()
+
+    def execute(self, stmt: Any) -> Any:
+        entita = stmt.column_descriptions[0]["entity"]
+        righe = [r for r in self.added if isinstance(r, entita)]
+        return SimpleNamespace(
+            scalars=lambda: iter(righe),
+            # Solo `_write_requirements` la usa: qui i requisiti sono sempre nuovi.
+            scalar_one_or_none=lambda: None,
+        )
+
+    def flush(self) -> None:
+        for n, riga in enumerate(self._match(), start=1001):
+            riga.id = n
+
+    def commit(self) -> None:
+        self.flush()
+        self.salvati = {r.job_id for r in self._match() if r.score is not None}
+
+    def _match(self) -> list[Match]:
+        return [r for r in self.added if isinstance(r, Match)]
+
+
+def _persisti(db: _FakeDb, **campi: Any) -> MatchReport:
+    report = MatchReport(criteria=MatchCriteria(), dry_run=False, **campi)
+    persist(db, report)  # type: ignore[arg-type]
+    return report
+
+
+def test_chi_ieri_si_era_fermato_prima_della_rubrica_oggi_e_nuovo() -> None:
+    """La riga ``match`` nasce gia' allo Stadio 0 o 1: averla non vuol dire essere
+    stati valutati, e un 88 preso il secondo giorno va segnalato come gli altri."""
+    db = _FakeDb()
+    scarto = Rejection(make_job(id=2), "eta", "troppo vecchio")
+    ieri = _persisti(db, ranked=_ranked(1), filtered=FilterResult(rejected=[scarto]))
+    assert ieri.new_job_ids == set()
+
+    valutati = [_scored(1, 88), _scored(2, 70)]
+    oggi = _persisti(db, ranked=_ranked(1, 2), scored=valutati)
+    assert oggi.new_job_ids == {1, 2}
+    assert oggi.match_ids == {r.job_id: r.id for r in db._match()}
+    assert set(oggi.match_ids.values()) == {1001, 1002}
+
+    rivalutati = _persisti(db, ranked=_ranked(1, 2), scored=valutati)
+    assert rivalutati.new_job_ids == set()
+
+
+# --- stadio 2: un annuncio non costa gli altri ------------------------------------
+
+
+def _stadio2(
+    monkeypatch: pytest.MonkeyPatch, quanti: int, provider: LLMProvider, db: _FakeDb | None
+) -> MatchReport:
+    monkeypatch.setattr(match_mod, "MIN_SECONDS_BETWEEN_CALLS", 0.0)
+    report = MatchReport(criteria=MatchCriteria(), dry_run=db is None)
+    report.ranked = _ranked(*range(1, quanti + 1))
+    _run_stage2(
+        db,  # type: ignore[arg-type]
+        report,
+        report.ranked,
+        make_profile(),
+        Settings(),
+        provider,
+        None,
+    )
+    return report
+
+
+def test_una_risposta_troncata_non_costa_gli_altri_annunci(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    buona = _assessment().model_dump_json()
+    strana = json.dumps({**json.loads(buona), "must_have": None, "min_years_experience": 1.5})
+    provider = _gemini(buona, strana, buona[:40], buona)
+    report = _stadio2(monkeypatch, 4, provider, None)
+    assert [s.job.id for s in report.scored] == [1, 2, 4]
+    assert [job_id for job_id, _ in report.errors] == [3]
+
+
+def test_i_punteggi_si_salvano_ogni_dieci_annunci(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Un guasto al dodicesimo non butta le dieci chiamate gia' pagate."""
+    db = _FakeDb()
+    buona = _assessment().model_dump_json()
+
+    with pytest.raises(StopIteration):  # il client finto ha solo undici risposte
+        _stadio2(monkeypatch, 12, _gemini(*[buona] * 11), db)
+    assert db.salvati == set(range(1, 11))
+
+
+def test_i_salvataggi_intermedi_non_tolgono_annunci_al_digest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Al salvataggio finale i primi dieci hanno gia' un punteggio: restano nuovi."""
+    db = _FakeDb()
+    buona = _assessment().model_dump_json()
+    report = _stadio2(monkeypatch, 12, _gemini(*[buona] * 12), db)
+    assert persist(db, report) == 12  # type: ignore[arg-type]
+    assert report.new_job_ids == set(range(1, 13))
+    assert report.match_ids.keys() == report.new_job_ids
+    assert len(db._match()) == 12

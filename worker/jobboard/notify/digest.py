@@ -1,7 +1,7 @@
 """Il digest di fine run: i nuovi annunci sopra soglia (Fase 8.3).
 
 "Nuovi" non e' "valutati oggi": e' ``report.new_job_ids``, cioe' annunci che
-**prima di questo salvataggio non avevano ancora una riga** ``match``. Senza
+**prima di questa run non avevano ancora un punteggio**. Senza
 questa distinzione un ``jb match --rescore`` — che ripassa dalla rubrica
 anche gli annunci gia' visti — spedirebbe una seconda mail identica alla
 prima per lo stesso annuncio.
@@ -58,14 +58,18 @@ def build_digest(
     oggetto_plurale = "nuovo annuncio" if len(candidati) == 1 else "nuovi annunci"
     oggetto = f"JobBoard — {len(candidati)} {oggetto_plurale} sopra soglia"
 
-    righe_html = "\n".join(_riga_html(s, public_app_url) for s in candidati)
+    # L'id del match, non quello dell'annuncio: e' quello che la pagina cerca. I due
+    # numeri sono entrambi piccoli interi, quindi lo scambio non dava un errore ma
+    # l'annuncio di un'altra azienda.
+    links = {s.job.id: f"{public_app_url}/annuncio/{report.match_ids[s.job.id]}" for s in candidati}
+    righe_html = "\n".join(_riga_html(s, links[s.job.id]) for s in candidati)
     html = _TEMPLATE.format(
         oggetto=escape(oggetto),
         soglia=notification.threshold,
         righe=righe_html,
         app_url=escape(public_app_url),
     )
-    testo = "\n".join(_riga_testo(s, public_app_url) for s in candidati)
+    testo = "\n".join(_riga_testo(s, links[s.job.id]) for s in candidati)
     text = f"{oggetto} (punteggio >= {notification.threshold}):\n\n{testo}\n\n{public_app_url}\n"
 
     return DigestEmail(subject=oggetto, html=html, text=text, count=len(candidati))
@@ -99,9 +103,8 @@ def send_digest(
     return digest
 
 
-def _riga_html(s: Scored, base_url: str) -> str:
+def _riga_html(s: Scored, link: str) -> str:
     job = s.job
-    link = f"{base_url}/annuncio/{job.id}"
     luogo = ", ".join(x for x in (job.city, job.country) if x) or "n.d."
     return (
         "<tr>"
@@ -117,9 +120,9 @@ def _riga_html(s: Scored, base_url: str) -> str:
     )
 
 
-def _riga_testo(s: Scored, base_url: str) -> str:
+def _riga_testo(s: Scored, link: str) -> str:
     job = s.job
-    return f"- {job.title} @ {job.company} — {s.score}% — {base_url}/annuncio/{job.id}"
+    return f"- {job.title} @ {job.company} — {s.score}% — {link}"
 
 
 #: Template minimo: colonna singola, nessun CSS esterno — le mail lo bloccano quasi

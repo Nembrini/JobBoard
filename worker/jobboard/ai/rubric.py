@@ -27,11 +27,12 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
-from typing import Any
+from typing import Any, cast
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from sqlalchemy import String
 
-from ..models import Job
+from ..models import Job, JobRequirements
 from ..schemas import MasterProfile
 from .client import LLMProvider, LLMResult
 
@@ -64,6 +65,10 @@ NEUTRAL = 50
 #: privacy e dichiarazioni di pari opportunità, che occupano token e non
 #: cambiano il giudizio.
 _MAX_DESCRIPTION_CHARS = 12_000
+
+#: Letta dalla colonna e non ricopiata: un numero scritto qui resterebbe indietro
+#: alla prima migration.
+_MAX_REMOTE_POLICY_CHARS = cast(String, JobRequirements.__table__.c.remote_policy.type).length
 
 
 class _Response(BaseModel):
@@ -171,6 +176,26 @@ class JobAssessment(_Response):
         """
         return _clamp(int(v)) if isinstance(v, int | float) else v
 
+    @field_validator(
+        "must_have",
+        "nice_to_have",
+        "tech_stack",
+        "languages_required",
+        "red_flags",
+        "gaps",
+        mode="before",
+    )
+    @classmethod
+    def _null_is_empty(cls, v: Any) -> Any:
+        """``null`` al posto di ``[]``: il modello sta dicendo "nessuno", non sbagliando."""
+        return [] if v is None else v
+
+    @field_validator("min_years_experience", "max_years_experience", mode="before")
+    @classmethod
+    def _whole_years(cls, v: Any) -> Any:
+        """Un annuncio che chiede "18 mesi" diventa 1.5, che Pydantic rifiuta come intero."""
+        return int(v) if isinstance(v, float) else v
+
     def subscores(self) -> dict[str, int]:
         """I sei giudizi, nell'ordine della rubrica."""
         return {nome: _clamp(int(getattr(self, nome))) for nome in RUBRIC_WEIGHTS}
@@ -186,7 +211,9 @@ class JobAssessment(_Response):
             "languages_required": {
                 lingua.code.lower(): lingua.level for lingua in self.languages_required
             },
-            "remote_policy": self.remote_policy,
+            # Il modello non conosce la larghezza della colonna, e un testo troppo
+            # lungo annullerebbe il salvataggio di tutti gli altri annunci.
+            "remote_policy": self.remote_policy and self.remote_policy[:_MAX_REMOTE_POLICY_CHARS],
             "requires_work_authorization": self.requires_work_authorization,
             "red_flags": self.red_flags,
         }
