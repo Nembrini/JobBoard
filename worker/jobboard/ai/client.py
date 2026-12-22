@@ -47,7 +47,14 @@ class LLMError(RuntimeError):
     questa e basta. Un ``ValidationError`` o un errore di rete lasciati passare
     com'erano fermano una run intera dello Stadio 2, che sa saltare
     un annuncio solo davanti a un ``LLMError``.
+
+    ``usage`` c'e' solo quando il provider ha risposto e la risposta si butta (vuota,
+    JSON non valido): quei token sono spesi e chi cattura li deve poter contare.
     """
+
+    def __init__(self, messaggio: str, usage: LLMUsage | None = None) -> None:
+        super().__init__(messaggio)
+        self.usage = usage
 
 
 class LLMTemporaryError(LLMError):
@@ -192,10 +199,11 @@ class GeminiProvider(LLMProvider):
     ) -> LLMResult[str]:
         used = model or self.settings.model_scoring
         response = self._call(prompt, used, system, temperature, schema=None)
+        usage = self._usage(response, used)
         text = (response.text or "").strip()
         if not text:
-            raise LLMError(f"{used} ha restituito una risposta vuota")
-        return LLMResult(text, self._usage(response, used))
+            raise LLMError(f"{used} ha restituito una risposta vuota", usage)
+        return LLMResult(text, usage)
 
     @_retry
     def generate_structured(
@@ -209,21 +217,22 @@ class GeminiProvider(LLMProvider):
     ) -> LLMResult[T]:
         used = model or self.settings.model_scoring
         response = self._call(prompt, used, system, temperature, schema=schema)
+        usage = self._usage(response, used)
 
         parsed = getattr(response, "parsed", None)
         if isinstance(parsed, schema):
-            return LLMResult(parsed, self._usage(response, used))
+            return LLMResult(parsed, usage)
 
         # Il parsing lato SDK non e' garantito: si ricade sul JSON grezzo, cosi'
         # un fallimento diventa un errore leggibile e non un None.
         raw = (response.text or "").strip()
         if not raw:
-            raise LLMError(f"{used} non ha prodotto output strutturato")
+            raise LLMError(f"{used} non ha prodotto output strutturato", usage)
         try:
             value = schema.model_validate_json(raw)
         except ValidationError as exc:
-            raise LLMError(f"{used} ha prodotto una risposta non valida: {exc}") from exc
-        return LLMResult(value, self._usage(response, used))
+            raise LLMError(f"{used} ha prodotto una risposta non valida: {exc}", usage) from exc
+        return LLMResult(value, usage)
 
     @_retry
     def generate_json(
@@ -239,16 +248,17 @@ class GeminiProvider(LLMProvider):
 
         used = model or self.settings.model_scoring
         response = self._call(prompt, used, system, temperature, schema=schema)
+        usage = self._usage(response, used)
         raw = (response.text or "").strip()
         if not raw:
-            raise LLMError(f"{used} non ha prodotto output strutturato")
+            raise LLMError(f"{used} non ha prodotto output strutturato", usage)
         try:
             data = json.loads(raw)
         except json.JSONDecodeError as exc:
-            raise LLMError(f"{used} ha prodotto JSON non valido: {exc}") from exc
+            raise LLMError(f"{used} ha prodotto JSON non valido: {exc}", usage) from exc
         if not isinstance(data, dict):
-            raise LLMError(f"{used} ha prodotto {type(data).__name__} invece di un oggetto")
-        return LLMResult(data, self._usage(response, used))
+            raise LLMError(f"{used} ha prodotto {type(data).__name__} invece di un oggetto", usage)
+        return LLMResult(data, usage)
 
     # -- dettagli ------------------------------------------------------------
 

@@ -36,7 +36,7 @@ def _score_style(score: int) -> str:
 
 def match_command(
     dry_run: Annotated[
-        bool, typer.Option("--dry-run/--commit", help="Calcola senza scrivere sul database.")
+        bool, typer.Option("--dry-run/--commit", help="Calcola senza salvare i punteggi.")
     ] = True,
     rescore: Annotated[
         bool, typer.Option("--rescore", help="Rivaluta anche gli annunci gia' valutati.")
@@ -106,10 +106,12 @@ def match_command(
             # Precisione voluta: gli embedding **vengono** salvati anche in
             # dry-run. Sono una cache derivata dall'annuncio, non una decisione:
             # buttarli via costringerebbe a ricalcolarli a ogni prova. Quello che
-            # --dry-run trattiene sono i punteggi.
+            # --dry-run trattiene sono i punteggi. Restano anche le chiamate LLM,
+            # che sono state pagate.
             console.print(
                 "\n[yellow]--dry-run: nessun punteggio e' stato salvato.[/] "
-                "Gli embedding calcolati restano in cache sul database. "
+                "Restano sul database gli embedding in cache e il consumo delle chiamate "
+                "LLM, che si legge con 'jobboard costs show'. "
                 "Ripeti con [bold]--commit[/] per salvare i match."
             )
         else:
