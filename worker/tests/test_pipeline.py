@@ -250,6 +250,27 @@ def test_contract_type(suggerimento: str, atteso: ContractType) -> None:
     assert norm.contract_type(_raw(contract_hint=suggerimento), "") is atteso
 
 
+@pytest.mark.parametrize(
+    ("testo", "atteso"),
+    [
+        ("Permanent contract", ContractType.PERMANENT),
+        ("Contract type: permanent", ContractType.PERMANENT),
+        ("permanent full_time", ContractType.PERMANENT),
+        ("Contratto a tempo indeterminato", ContractType.PERMANENT),
+        ("Fixed-term contract", ContractType.FIXED_TERM),
+        ("Temporary contract", ContractType.FIXED_TERM),
+        # "contract" da solo resta il lavoro a contratto, anche a tempo pieno.
+        ("Contract", ContractType.CONTRACT),
+        ("contract full_time", ContractType.CONTRACT),
+        ("Full-time contract", ContractType.CONTRACT),
+        ("Freelance, permanent collaboration", ContractType.CONTRACT),
+    ],
+)
+def test_contract_da_solo_non_batte_il_tipo_dichiarato(testo: str, atteso: ContractType) -> None:
+    assert norm.contract_type(_raw(contract_hint=testo), "") is atteso
+    assert norm.contract_type(_raw(), testo) is atteso
+
+
 def test_a_full_time_internship_is_an_internship() -> None:
     """L'ordine della tabella conta: la voce piu' specifica vince."""
     job = _raw(title="Software Engineering Intern", contract_hint="Full-time")

@@ -293,14 +293,17 @@ def work_mode(job: RawJob, description: str) -> WorkMode:
 
 #: Ordine significativo: si ferma alla prima corrispondenza, e le voci più
 #: specifiche vengono prima. "Full-time internship" è uno stage, non un
-#: indeterminato.
+#: indeterminato. "Contract" da solo viene dopo i tipi dichiarati, altrimenti
+#: "permanent contract" risulta freelance; "full-time" non basta a smentirlo.
 _CONTRACT_PATTERNS: tuple[tuple[ContractType, str], ...] = (
     (ContractType.INTERNSHIP, r"\b(intern|internship|stage|tirocin\w*|praktikum)\b"),
     (ContractType.APPRENTICESHIP, r"\b(apprendistato|apprenticeship|ausbildung)\b"),
-    (ContractType.CONTRACT, r"\b(freelance|contractor|partita iva|p\.? ?iva|b2b|contract)\b"),
+    (ContractType.CONTRACT, r"\b(freelance|contractor|partita iva|p\.? ?iva|b2b)\b"),
     (ContractType.FIXED_TERM, r"\b(fixed[- ]term|temporary|tempo determinato|befristet)\b"),
     (ContractType.PART_TIME, r"\b(part[- ]?time|tempo parziale|teilzeit)\b"),
-    (ContractType.PERMANENT, r"\b(permanent|full[- ]?time|indeterminato|unbefristet|vollzeit)\b"),
+    (ContractType.PERMANENT, r"\b(permanent|indeterminato|unbefristet)\b"),
+    (ContractType.CONTRACT, r"\bcontract\b"),
+    (ContractType.PERMANENT, r"\b(full[- ]?time|vollzeit)\b"),
 )
 
 _CONTRACTS = tuple((tipo, re.compile(p, re.IGNORECASE)) for tipo, p in _CONTRACT_PATTERNS)
