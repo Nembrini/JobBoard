@@ -48,14 +48,19 @@ schtasks /create /f /tn "JobBoard - backup notturno" ^
 if errorlevel 1 goto :errore
 
 echo.
-echo Imposto il recupero delle due attivita' giornaliere se il PC era spento
-echo all'ora prevista ("esegui appena possibile se un avvio pianificato viene
-echo ignorato")...
-REM schtasks.exe non espone questa spunta da riga di comando, ma il modulo
+echo Imposto avvio anche a batteria, durata massima di 2 ore e, per le due
+echo giornaliere, il recupero se il PC era spento all'ora prevista...
+REM Batteria: schtasks /create vieta di suo l'avvio a batteria e ferma
+REM l'attivita' se si stacca il cavo. Su un portatile vuol dire niente
+REM raccolta, niente backup e bottoni in coda per sempre, senza un errore.
+REM Durata: il default e' 72 ore, e finche' un'esecuzione bloccata non finisce
+REM i tick successivi vengono ignorati.
+REM
+REM schtasks.exe non espone queste spunte da riga di comando, ma il modulo
 REM PowerShell ScheduledTasks si': niente XML scritto a mano, e verificato che
 REM la proprieta' regge davvero (Get-ScheduledTask la rilegge True dopo la
 REM scrittura), non solo che il comando sia uscito senza errori.
-powershell -NoProfile -NonInteractive -Command "foreach ($n in 'JobBoard - trigger giornaliero','JobBoard - backup notturno') { $t = Get-ScheduledTask -TaskName $n; $s = $t.Settings; $s.StartWhenAvailable = $true; Set-ScheduledTask -TaskName $n -Settings $s | Out-Null }"
+powershell -NoProfile -NonInteractive -Command "$ErrorActionPreference = 'Stop'; foreach ($n in 'JobBoard - worker','JobBoard - trigger giornaliero','JobBoard - backup notturno') { $t = Get-ScheduledTask -TaskName $n; $s = $t.Settings; $s.DisallowStartIfOnBatteries = $false; $s.StopIfGoingOnBatteries = $false; $s.ExecutionTimeLimit = 'PT2H'; if ($n -ne 'JobBoard - worker') { $s.StartWhenAvailable = $true }; Set-ScheduledTask -TaskName $n -Settings $s | Out-Null }"
 if errorlevel 1 goto :errore
 
 echo.
@@ -72,7 +77,7 @@ goto :fine
 
 :errore
 echo.
-echo schtasks ha risposto con un errore - vedi il messaggio sopra. Le attivita'
+echo Windows ha risposto con un errore - vedi il messaggio sopra. Le attivita'
 echo eventualmente gia' create restano; correggi e rilancia .\setup-scheduler.
 exit /b 1
 

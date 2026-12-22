@@ -922,8 +922,7 @@ Ogni sito di carriere SAP SuccessFactors (Career Site Builder) pubblica
 chiave. Sta spesso su un dominio aziendale (`career.technoprobe.com`), quindi l'URL da
 solo non basta a riconoscerlo: `verify_board` scarica la pagina, cerca gli asset
 `rmkcdn.successfactors.com`, e conferma con il feed (200, un RSS, almeno un `g:id`). Il
-token della board è l'host, e l'`external_id` è `{host}:{g:id}`. Misure e controprove
-in `research_notes/Ricerca ampia/successfactors_technoprobe.md`.
+token della board è l'host, e l'`external_id` è `{host}:{g:id}`.
 
 **La data costa una GET per annuncio.** Il feed non ha date: `g:expiration_date` è un
 valore a scorrimento, trenta giorni dopo la lettura e uguale su tutti gli annunci, e il

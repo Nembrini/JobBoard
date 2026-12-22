@@ -9,6 +9,15 @@ data/
 *.docx
 !docs/**/*.pdf
 
+# --- Appunti personali ---
+# Il repository e' pubblico: note di ricerca, revisioni e preparazione ai colloqui
+# finirebbero online al primo `git add -A`.
+.scratch/
+reports/
+research_notes/
+docs/DISCORSO_COLLOQUIO.md
+docs/corso-colloquio/
+
 # --- Python ---
 .venv/
 venv/
