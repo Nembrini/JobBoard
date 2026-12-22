@@ -194,6 +194,44 @@ def test_no_signal_means_unknown_not_onsite() -> None:
     assert norm.work_mode(_raw(), "Cerchiamo una persona in gamba.") is WorkMode.UNKNOWN
 
 
+@pytest.mark.parametrize(
+    ("titolo", "descrizione", "atteso"),
+    [
+        # "Hybrid" è una tecnologia, non il modo di lavorare.
+        ("Hybrid App Developer", "", WorkMode.UNKNOWN),
+        ("Hybrid Mobile Developer", "", WorkMode.UNKNOWN),
+        ("Hybrid Cloud Engineer", "", WorkMode.UNKNOWN),
+        ("Sviluppatore app ibrida", "", WorkMode.UNKNOWN),
+        ("Developer", "You will build hybrid apps with Ionic.", WorkMode.UNKNOWN),
+        ("Developer", "Gestione di un cloud ibrido.", WorkMode.UNKNOWN),
+        ("Hybrid App Developer (Remote)", "", WorkMode.REMOTE),
+        ("Cloud Engineer - Hybrid", "", WorkMode.HYBRID),
+        ("Developer", "Hybrid working model, two days in the office.", WorkMode.HYBRID),
+        ("Developer", "Offriamo lavoro ibrido.", WorkMode.HYBRID),
+        # Il remoto negato non è remoto, e non si sa che cosa sia.
+        ("Developer", "Non è previsto lavoro da remoto.", WorkMode.UNKNOWN),
+        ("Developer", "Lo smart working non è previsto.", WorkMode.UNKNOWN),
+        ("Developer", "This is not a remote position.", WorkMode.UNKNOWN),
+        ("Developer", "Remote work is not available.", WorkMode.UNKNOWN),
+        ("Developer (non remoto)", "", WorkMode.UNKNOWN),
+        ("Developer", "No hybrid or remote options.", WorkMode.UNKNOWN),
+        ("Developer", "Non è richiesta esperienza. Lavoro da remoto.", WorkMode.REMOTE),
+        ("Developer", "Smart working senza vincoli di sede.", WorkMode.REMOTE),
+        ("Developer", "Remote, not just on paper.", WorkMode.REMOTE),
+        ("Developer", "Not hybrid: fully remote.", WorkMode.REMOTE),
+    ],
+)
+def test_modalita_tecnologie_ibride_e_remoto_negato(
+    titolo: str, descrizione: str, atteso: WorkMode
+) -> None:
+    assert norm.work_mode(_raw(title=titolo), descrizione) is atteso
+
+
+def test_un_app_ibrida_non_rende_ibrido_un_annuncio_marcato_remoto() -> None:
+    job = _raw(title="Hybrid App Developer", is_remote=True)
+    assert norm.work_mode(job, "We build hybrid applications.") is WorkMode.REMOTE
+
+
 # --- contratto e livello ------------------------------------------------------
 
 

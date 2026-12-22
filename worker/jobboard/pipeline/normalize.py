@@ -195,6 +195,13 @@ def tidy_title(title: str) -> str:
 
 # --- modalità di lavoro -------------------------------------------------------
 
+#: "Hybrid app", "cloud ibrido": nomi di tecnologie, non il modo di lavorare.
+_TECNOLOGIA_IBRIDA = re.compile(
+    r"\bhybrid[- ](?:mobile|web|apps?|applications?|cloud|framework|search"
+    r"|architectures?|infrastructures?)\b"
+    r"|\b(?:app|applicazione|cloud|mobile|architettura|infrastruttura)\s+ibrid[oa]\b",
+    re.IGNORECASE,
+)
 _HYBRID = re.compile(r"\b(hybrid|ibrid[oa]|misto|part[- ]?remote)\b", re.IGNORECASE)
 _REMOTE = re.compile(
     r"\b(remote|remoto|da remoto|smart[- ]working|telelavoro|work from home)\b",
@@ -206,8 +213,15 @@ _FULL_REMOTE = re.compile(
 #: "Non è previsto il full remote": la negazione sta poco prima, nella stessa
 #: frase. "Senza vincoli di sede" e "nessun obbligo" invece promettono, non negano.
 _NEGAZIONE = re.compile(
-    r"\b(?:non?|not|cannot|can't|isn't"
+    r"\b(?:(?:non?|not)(?!\s+solo\b|\s+only\b|[- ]?code\b)|cannot|can't|isn't"
     r"|(?:senza|without|nessun\w*)(?!\s+(?:\w+\s+)?(?:vincol|obblig|limit|problem|constraint)))\b",
+    re.IGNORECASE,
+)
+#: "Lo smart working non è previsto": la negazione può anche seguire.
+_NEGAZIONE_DOPO = re.compile(
+    r"\s*(?:(?:work|working)\s+)?(?:(?:è|is)\s+)?(?:non|not|isn't)\s+(?:(?:è|is)\s+)?"
+    r"(?:previst|possibil|disponibil|consentit|ammess"
+    r"|available|possible|offered|supported|an option)",
     re.IGNORECASE,
 )
 #: "Full remote dopo il primo anno", "riservato ai senior": non vale per tutti, o
@@ -216,13 +230,17 @@ _NEGAZIONE = re.compile(
 _CONDIZIONE = re.compile(r"\s*(?:\w+\s+){0,2}?(?:dopo|after|riservat\w*|reserved)\b", re.IGNORECASE)
 
 
-def _promises_remote(testo: str) -> bool:
-    """``True`` se il testo promette il remoto pieno senza negarlo né condizionarlo."""
+def _dichiara(modalita: re.Pattern[str], testo: str) -> bool:
+    """``True`` se il testo afferma la modalità senza negarla né condizionarla.
+
+    Nel dubbio è ``False``: una modalità sbagliata decide il filtro sul luogo.
+    """
     return any(
         not _NEGAZIONE.search(frase[max(0, m.start() - 40) : m.start()])
+        and not _NEGAZIONE_DOPO.match(frase, m.end())
         and not _CONDIZIONE.match(frase, m.end())
-        for frase in re.split(r"[.\n;:,!?]", testo)
-        for m in _FULL_REMOTE.finditer(frase)
+        for frase in re.split(r"[.\n;:,!?]", _TECNOLOGIA_IBRIDA.sub(" ", testo))
+        for m in modalita.finditer(frase)
     )
 
 
@@ -244,15 +262,19 @@ def work_mode(job: RawJob, description: str) -> WorkMode:
     # JSearch dichiara ``false`` sul 97% degli annunci, anche su quelli che nel
     # testo scrivono "full remote": quel falso non e' un dato, e prenderlo per
     # buono faceva scartare per citta' dei lavori remoti.
-    if job.is_remote is False and not _HYBRID.search(testa) and _promises_remote(description):
+    if (
+        job.is_remote is False
+        and not _dichiara(_HYBRID, testa)
+        and _dichiara(_FULL_REMOTE, description)
+    ):
         return WorkMode.REMOTE
     # Un annuncio marcato remoto che parla di ibrido è ibrido: è il caso comune
     # degli aggregatori, che appiattiscono tutto su una spunta sì/no.
-    if _HYBRID.search(testa):
+    if _dichiara(_HYBRID, testa):
         return WorkMode.HYBRID
     if job.is_remote is True:
-        return WorkMode.HYBRID if _HYBRID.search(description[:1500]) else WorkMode.REMOTE
-    if _REMOTE.search(testa):
+        return WorkMode.HYBRID if _dichiara(_HYBRID, description[:1500]) else WorkMode.REMOTE
+    if _dichiara(_REMOTE, testa):
         return WorkMode.REMOTE
     if _ONSITE.search(testa):
         return WorkMode.ON_SITE
@@ -260,9 +282,9 @@ def work_mode(job: RawJob, description: str) -> WorkMode:
         return WorkMode.ON_SITE
 
     inizio = description[:1500]
-    if _HYBRID.search(inizio):
+    if _dichiara(_HYBRID, inizio):
         return WorkMode.HYBRID
-    if _REMOTE.search(inizio):
+    if _dichiara(_REMOTE, inizio):
         return WorkMode.REMOTE
     return WorkMode.UNKNOWN
 
