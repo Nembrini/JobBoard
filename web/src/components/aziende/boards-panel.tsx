@@ -9,6 +9,7 @@ import {
   pausaBoard,
   rifiutaBoard,
   rinominaBoard,
+  riverificaBoard,
   type Esito,
 } from "@/lib/board-actions";
 import type { BoardVista } from "@/lib/boards";
@@ -89,6 +90,16 @@ export function BoardsPanel({ boards }: { boards: BoardVista[] }) {
             {seguite.map((b) => (
               <li key={b.id} className="flex flex-wrap items-start gap-4 p-4">
                 <Intestazione board={b} disabilitato={pending} esegui={esegui} />
+                {b.status === "pending" || b.status === "to_verify" ? (
+                  <button
+                    type="button"
+                    disabled={pending}
+                    onClick={() => esegui(() => riverificaBoard({ id: b.id }))}
+                    className="border-border inline-flex h-8 items-center rounded-lg border px-3 text-sm font-medium disabled:opacity-50"
+                  >
+                    Riverifica
+                  </button>
+                ) : null}
                 {b.status === "followed" || b.status === "pending" || b.status === "paused" ? (
                   <button
                     type="button"
@@ -229,7 +240,10 @@ function Intestazione({
         </span>
         {ATS[b.atsType] ? <span className="text-muted-foreground"> · {ATS[b.atsType]}</span> : null}
         {b.status === "pending" ? (
-          <span className="text-muted-foreground"> · ATS non ancora leggibile</span>
+          <span className="text-muted-foreground break-all">
+            {" · "}
+            {b.lastError ?? "ATS non ancora leggibile"}
+          </span>
         ) : null}
       </p>
       {inErrore ? (

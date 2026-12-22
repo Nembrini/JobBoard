@@ -136,6 +136,22 @@ export async function setBoardPausa(id: number, pausa: boolean): Promise<boolean
 }
 
 /**
+ * Rimanda al worker una board «in attesa»: ci finisce anche per un sito giù al
+ * momento della verifica, e reincollare l'URL non serve perché c'è già. Vale pure
+ * per una «da verificare», rimasta tale se il suo task è fallito. L'errore vecchio
+ * si azzera qui: il worker non lo fa quando l'ATS resta sconosciuto.
+ */
+export async function rimettiDaVerificare(id: number): Promise<boolean> {
+  await guard();
+  const righe = await getDb()
+    .update(board)
+    .set({ status: "to_verify", lastError: null, updatedAt: new Date() })
+    .where(and(eq(board.id, id), inArray(board.status, ["pending", "to_verify"])))
+    .returning({ id: board.id });
+  return righe.length > 0;
+}
+
+/**
  * Esito di Filippo su una board proposta. Approvata torna «da verificare»: è il
  * worker a decidere se diventa seguita o in attesa, come per una incollata.
  */
