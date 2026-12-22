@@ -79,7 +79,3 @@ class ApplicantInfoBank(_Base):
         questo metodo non emette un'intestazione senza contenuto sotto.
         """
         return "\n".join(f"[id: {voce.id}] {voce.label}: {voce.text}" for voce in self.items)
-
-    def known_texts(self) -> dict[str, str]:
-        """Id -> testo, per il controllo delle cifre in :mod:`jobboard.ai.validator`."""
-        return {voce.id: voce.text for voce in self.items}

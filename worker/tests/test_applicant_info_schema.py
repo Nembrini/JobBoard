@@ -36,12 +36,3 @@ def test_to_prompt_block_espone_l_id_e_l_etichetta() -> None:
 
 def test_to_prompt_block_vuoto_se_il_pool_e_vuoto() -> None:
     assert ApplicantInfoBank().to_prompt_block() == ""
-
-
-def test_known_texts_mappa_id_al_testo() -> None:
-    seconda = _voce(id="lingua-cinese", label="Lingue", text="HSK 3")
-    bank = ApplicantInfoBank(items=[_voce(), seconda])
-    assert bank.known_texts() == {
-        "disponibilita-trasferte": "Disponibile a trasferte di due giorni al mese.",
-        "lingua-cinese": "HSK 3",
-    }

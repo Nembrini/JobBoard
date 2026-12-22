@@ -192,7 +192,6 @@ export type Bullet = Experience["bullets"][number];
 export type Education = MasterProfile["education"][number];
 export type Project = MasterProfile["projects"][number];
 export type Certification = MasterProfile["certifications"][number];
-export type LanguageSkill = MasterProfile["languages"][number];
 
 function tuttiGliId(p: {
   experiences: { id: string; bullets: { id: string }[] }[];

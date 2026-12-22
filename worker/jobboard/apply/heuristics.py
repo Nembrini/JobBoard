@@ -153,7 +153,6 @@ _NO = frozenset({"no", "n", "false", "falso"})
 #: presentazione, ed e' un secondo ``input[type=file]`` che non va confuso col
 #: primo solo perche' e' il primo della pagina.
 RESUME_KEYWORDS: tuple[str, ...] = ("resume", "cv", "curriculum")
-COVER_LETTER_KEYWORDS: tuple[str, ...] = ("cover letter", "lettera di presentazione", "motivation")
 
 
 def _score(field: DetectedField, keywords: tuple[str, ...]) -> int:
@@ -300,10 +299,6 @@ def match_fields(detected: list[DetectedField], plan: FieldPlan) -> list[FillAct
 def find_resume_field(detected: list[DetectedField]) -> DetectedField | None:
     """Il campo file su cui caricare il curriculum, se il form ne ha uno."""
     return _find_file_field(detected, RESUME_KEYWORDS)
-
-
-def find_cover_letter_field(detected: list[DetectedField]) -> DetectedField | None:
-    return _find_file_field(detected, COVER_LETTER_KEYWORDS)
 
 
 def _find_file_field(

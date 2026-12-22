@@ -25,7 +25,6 @@ sola chiamata.
 
 from __future__ import annotations
 
-import datetime as dt
 import logging
 from typing import Any, cast
 
@@ -374,13 +373,3 @@ def neutralize_unknowable(assessment: JobAssessment, job: Job) -> list[str]:
         neutralizza("nice_to_have_coverage")
 
     return corretti
-
-
-def to_requirements_row(assessment: JobAssessment, job_id: int, model: str) -> dict[str, Any]:
-    """I valori per una riga ``job_requirements``."""
-    return {
-        "job_id": job_id,
-        **assessment.requirement_fields(),
-        "extracted_with": model,
-        "extracted_at": dt.datetime.now(dt.UTC),
-    }
