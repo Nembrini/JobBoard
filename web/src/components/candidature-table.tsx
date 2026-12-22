@@ -26,7 +26,14 @@ const OPZIONI_STATO = [
  * pattern di `RowActions` nella tabella annunci: su una connessione lenta un
  * `<select>` che non reagisce subito viene toccato una seconda volta.
  */
-export function CandidatureTable({ righe }: { righe: CandidaturaRow[] }) {
+export function CandidatureTable({
+  righe,
+  incerte,
+}: {
+  righe: CandidaturaRow[];
+  /** Per candidatura, l'oggetto della mail che il worker non ha saputo attribuire con certezza. */
+  incerte: Record<number, string>;
+}) {
   if (righe.length === 0) {
     return (
       <p className="text-muted-foreground rounded-xl border border-dashed p-8 text-center text-sm">
@@ -51,7 +58,7 @@ export function CandidatureTable({ righe }: { righe: CandidaturaRow[] }) {
         </thead>
         <tbody className="divide-y">
           {righe.map((riga) => (
-            <Riga key={riga.applicationId} riga={riga} />
+            <Riga key={riga.applicationId} riga={riga} mailIncerta={incerte[riga.applicationId]} />
           ))}
         </tbody>
       </table>
@@ -59,7 +66,7 @@ export function CandidatureTable({ righe }: { righe: CandidaturaRow[] }) {
   );
 }
 
-function Riga({ riga }: { riga: CandidaturaRow }) {
+function Riga({ riga, mailIncerta }: { riga: CandidaturaRow; mailIncerta?: string }) {
   const router = useRouter();
   const [stato, setStato] = useState(riga.status);
   const [daServer, setDaServer] = useState(riga.status);
@@ -99,6 +106,14 @@ function Riga({ riga }: { riga: CandidaturaRow }) {
           {riga.title}
         </Link>
         <span className="text-muted-foreground block truncate text-xs">{riga.company}</span>
+        {mailIncerta ? (
+          <span
+            className="block truncate text-xs text-amber-700 dark:text-amber-500"
+            title={`Abbinamento incerto, stato non modificato: ${mailIncerta}`}
+          >
+            Mail incerta: «{mailIncerta}»
+          </span>
+        ) : null}
       </td>
       <td className="px-4 py-3">
         <ScoreBadge score={riga.score} />
