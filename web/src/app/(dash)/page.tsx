@@ -30,7 +30,7 @@ export default async function Dashboard(props: PageProps<"/">) {
   const filters = parseFilters(params);
   const [pagina, opzioni, contatori, worker, raccolta] = await Promise.all([
     listMatches(filters),
-    getFilterOptions(),
+    getFilterOptions(filters.showHidden),
     getCounters(),
     getWorkerStatus(),
     getLatestTask("run_pipeline"),

@@ -94,7 +94,15 @@ export default async function CvPage() {
                 dato che non si riesce a leggere per intero.
               </Avviso>
             ) : profilo.masterProfile ? (
-              <ProfileEditor iniziale={profilo.masterProfile} />
+              // L'editor copia il profilo nel proprio stato una volta sola: senza
+              // `key` dopo «Sostituisci» mostrerebbe il vecchio, e «Salva» lo
+              // rimetterebbe sopra il nuovo. La chiave cambia col file caricato
+              // (il percorso porta un timestamp), non con un salvataggio a mano,
+              // che perderebbe la conferma e il fuoco.
+              <ProfileEditor
+                key={`${profilo.sourceStoragePath} ${profilo.sourceFileName}`}
+                iniziale={profilo.masterProfile}
+              />
             ) : null}
 
             {informazioni.invalido ? (

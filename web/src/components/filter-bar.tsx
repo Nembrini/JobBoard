@@ -4,7 +4,13 @@ import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useState, useTransition } from "react";
 import { SlidersHorizontal, X } from "lucide-react";
 
-import { SORTS, WORK_MODES, type MatchFilters, type Sort } from "@/lib/filters";
+import {
+  activeFilterCount,
+  SORTS,
+  WORK_MODES,
+  type MatchFilters,
+  type Sort,
+} from "@/lib/filters";
 import { formatSource, WORK_MODE_LABEL } from "@/lib/format";
 
 /**
@@ -54,15 +60,7 @@ export function FilterBar({
     });
   }
 
-  const attivi =
-    filters.workModes.length +
-    filters.countries.length +
-    filters.sources.length +
-    filters.publishers.length +
-    (filters.minScore > 0 ? 1 : 0) +
-    (filters.onlyNew ? 1 : 0) +
-    (filters.hideSeen ? 1 : 0) +
-    (filters.onlyShortlist ? 1 : 0);
+  const attivi = activeFilterCount(filters);
 
   return (
     <div className={pending ? "opacity-60 transition-opacity" : "transition-opacity"}>
@@ -93,6 +91,9 @@ export function FilterBar({
         </Toggle>
         <Toggle attivo={filters.hideSeen} onClick={() => aggiorna((p) => toggle(p, "unseen"))}>
           Nascondi già visti
+        </Toggle>
+        <Toggle attivo={filters.showHidden} onClick={() => aggiorna((p) => toggle(p, "hidden"))}>
+          Mostra nascosti
         </Toggle>
 
         <div className="ml-auto flex items-center gap-2">

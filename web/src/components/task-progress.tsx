@@ -20,8 +20,9 @@ import type { StatoTask } from "@/lib/tasks";
  * Il polling interroga `/api/tasks`, non `router.refresh()`: la dashboard fa
  * tre query e ricaricarla ogni pochi secondi per muovere una barra sarebbe un
  * carico ricorrente su Supabase per un dato che sta in una riga sola. Il
- * refresh vero si fa **una volta**, quando il lavoro finisce e c'è davvero
- * qualcosa di nuovo da mostrare.
+ * refresh vero si fa **una volta**, quando il lavoro si conclude — bene, male o
+ * annullato: i bottoni che l'hanno chiesto si riaccendono solo coi dati nuovi
+ * del server.
  */
 
 /** Cadenza del polling. Il worker riscrive il progresso a ogni passo della
@@ -68,6 +69,10 @@ const TESTI: Record<TaskType, Testi> = {
   },
 };
 
+function concluso(task: StatoTask): boolean {
+  return task.status !== "pending" && task.status !== "running";
+}
+
 export function TaskProgress({
   iniziale,
   workerOnline,
@@ -88,7 +93,7 @@ export function TaskProgress({
   // A quale task è già stato dedicato un `router.refresh()`. Parte già
   // "consumato" se il server ci consegna un lavoro concluso: quello è successo
   // prima che questa pagina esistesse, e i suoi dati sono già nell'HTML.
-  const rinfrescatoPer = useRef(iniziale?.status === "done" ? iniziale.id : null);
+  const rinfrescatoPer = useRef(iniziale && concluso(iniziale) ? iniziale.id : null);
 
   // Il server è la fonte di verità. Riallineare durante il render invece che in
   // un effetto evita il lampeggio di un valore vecchio, ed è il caso previsto
@@ -124,9 +129,11 @@ export function TaskProgress({
       if (fermato || !aggiornato) return;
 
       setStato(aggiornato);
-      if (aggiornato.status === "done" && rinfrescatoPer.current !== aggiornato.id) {
-        // Una volta sola, alla fine: ora i dati del server sono cambiati
-        // davvero, e questo è il momento in cui vale la pena rileggerli.
+      if (concluso(aggiornato) && rinfrescatoPer.current !== aggiornato.id) {
+        // Una volta sola, alla fine. Anche se è fallito: chi ha disabilitato un
+        // bottone guarda lo stato mandato dal server, e senza rileggerlo
+        // resterebbe spento fino al ricaricamento. L'errore resta qui sotto,
+        // perché il server lo consegna ancora per un giorno.
         rinfrescatoPer.current = aggiornato.id;
         router.refresh();
       }

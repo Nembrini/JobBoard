@@ -68,7 +68,7 @@ export function MatchTable({ items }: { items: MatchListItem[] }) {
                   </Link>
                   <span className="text-muted-foreground mt-1 flex items-center gap-2 text-xs">
                     <span className="num">{formatDate(item.postedAt)}</span>
-                    {item.status === "new" ? <NewFlag /> : null}
+                    <StatusFlag status={item.status} />
                   </span>
                 </td>
 
@@ -134,7 +134,7 @@ export function MatchTable({ items }: { items: MatchListItem[] }) {
               <Note item={item} />
               <SalaryCell value={formatSalary(item)} />
               <span className="num text-xs">{formatDate(item.postedAt)}</span>
-              {item.status === "new" ? <NewFlag /> : null}
+              <StatusFlag status={item.status} />
             </div>
 
             <div className="mt-4 flex items-center justify-between gap-3">
@@ -152,8 +152,15 @@ export function MatchTable({ items }: { items: MatchListItem[] }) {
   );
 }
 
-/** "Mai aperto". Un puntino più un'etichetta, non solo il colore. */
-function NewFlag() {
+/**
+ * Lo stato della riga, scritto: "nuovo" è mai aperto, "candidato" spiega perché
+ * stella e «Nascondi» sono spenti, "nascosto" distingue le righe rientrate con
+ * «Mostra nascosti». Un'etichetta, non solo il colore.
+ */
+function StatusFlag({ status }: { status: MatchListItem["status"] }) {
+  if (status === "applied") return <span className="font-medium text-emerald-600">candidato</span>;
+  if (status === "hidden") return <span className="font-medium">nascosto</span>;
+  if (status !== "new") return null;
   return (
     <span className="text-primary inline-flex items-center gap-1.5 font-medium">
       <span aria-hidden className="bg-primary size-1.5 rounded-full" />

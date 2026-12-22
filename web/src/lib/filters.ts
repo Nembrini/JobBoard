@@ -32,6 +32,8 @@ export type MatchFilters = {
   hideSeen: boolean;
   /** Solo la shortlist. */
   onlyShortlist: boolean;
+  /** Rimette in elenco anche i nascosti, per poterli ripristinare. */
+  showHidden: boolean;
   sort: Sort;
   page: number;
   perPage: number;
@@ -46,6 +48,7 @@ export const DEFAULT_FILTERS: MatchFilters = {
   onlyNew: false,
   hideSeen: false,
   onlyShortlist: false,
+  showHidden: false,
   sort: "score",
   page: 1,
   perPage: 25,
@@ -80,6 +83,7 @@ export function parseFilters(params: RawParams): MatchFilters {
     onlyNew: params.new === "1",
     hideSeen: params.unseen === "1",
     onlyShortlist: params.shortlist === "1",
+    showHidden: params.hidden === "1",
     sort: pickOne(params.sort, SORTS, DEFAULT_FILTERS.sort),
     page: Math.max(1, int(params.page, 1)),
     perPage: clamp(int(params.per, DEFAULT_FILTERS.perPage), 5, MAX_PER_PAGE),
@@ -100,6 +104,7 @@ export function toSearchParams(filters: Partial<MatchFilters>): URLSearchParams 
   if (f.onlyNew) out.set("new", "1");
   if (f.hideSeen) out.set("unseen", "1");
   if (f.onlyShortlist) out.set("shortlist", "1");
+  if (f.showHidden) out.set("hidden", "1");
   if (f.sort !== DEFAULT_FILTERS.sort) out.set("sort", f.sort);
   if (f.page > 1) out.set("page", String(f.page));
   if (f.perPage !== DEFAULT_FILTERS.perPage) out.set("per", String(f.perPage));
@@ -118,7 +123,8 @@ export function activeFilterCount(f: MatchFilters): number {
     f.publishers.length +
     (f.onlyNew ? 1 : 0) +
     (f.hideSeen ? 1 : 0) +
-    (f.onlyShortlist ? 1 : 0)
+    (f.onlyShortlist ? 1 : 0) +
+    (f.showHidden ? 1 : 0)
   );
 }
 
