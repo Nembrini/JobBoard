@@ -146,12 +146,15 @@ export async function updateApplicationStatusManually(
     if (!precedente) return null;
 
     const adesso = new Date();
+    const cambiato = precedente !== nuovoStato;
     await tx
       .update(application)
-      .set({ status: nuovoStato, updatedAt: adesso })
+      // La data del promemoria parla del silenzio di prima: come fa il worker
+      // quando arriva una mail, un cambio di stato la toglie.
+      .set({ status: nuovoStato, updatedAt: adesso, ...(cambiato && { followUpDueAt: null }) })
       .where(eq(application.id, applicationId));
 
-    if (precedente !== nuovoStato) {
+    if (cambiato) {
       await tx.insert(applicationEvent).values({
         applicationId,
         eventType: "status_changed",

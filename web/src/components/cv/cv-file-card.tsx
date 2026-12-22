@@ -169,8 +169,9 @@ export function CvFileCard({
             <TriangleAlert className="mt-0.5 size-4 shrink-0 text-amber-500" />
             <span>
               Rimuovere il profilo <strong>ferma il matching</strong> e cancella la revisione fatta
-              a mano sul JSON, che è il passaggio più lungo della configurazione. Gli annunci già
-              valutati restano, ma non se ne valutano di nuovi finché non carichi un altro CV.
+              a mano sul JSON, che è il passaggio più lungo della configurazione. Spariscono anche
+              i CV caricati in precedenza; quelli generati per le candidature restano. Gli annunci
+              già valutati restano, ma non se ne valutano di nuovi finché non carichi un altro CV.
             </span>
           </p>
           <div className="flex flex-wrap items-center gap-2">

@@ -235,6 +235,12 @@ export function CvPanel({
         </div>
       </div>
 
+      {/* Accanto al bottone che prepara; con la conferma aperta la riga sta lì dentro. */}
+      {(statoInvio?.status === "approved" || statoInvio?.status === "needs_human") &&
+      !chiedeConfermaAzienda ? (
+        <DoveVanno link={statoInvio.linkForm} />
+      ) : null}
+
       {!rigenerabile ? (
         <p className="text-muted-foreground text-sm">
           La candidatura è già partita: il CV non si rigenera, perché sovrascriverebbe la copia
@@ -268,10 +274,13 @@ export function CvPanel({
 
       {chiedeConfermaAzienda ? (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/5 p-3 text-sm">
-          <p className="text-muted-foreground">
-            È la prima candidatura verso questa azienda: confermi che il worker apra il browser e
-            prepari il form?
-          </p>
+          <div className="space-y-1">
+            <p className="text-muted-foreground">
+              È la prima candidatura verso questa azienda: confermi che il worker{" "}
+              {statoInvio?.linkForm ? "apra il browser e prepari il form" : "la prepari"}?
+            </p>
+            <DoveVanno link={statoInvio?.linkForm ?? null} />
+          </div>
           <div className="flex shrink-0 gap-2">
             <button
               type="button"
@@ -309,6 +318,53 @@ export function CvPanel({
         <Contenuto cv={cv} pdfUrl={pdfUrl} />
       )}
     </section>
+  );
+}
+
+/**
+ * A chi vanno i dati e quali, detto **prima** di preparare: il form li riceve
+ * appena compilato, senza aspettare il tuo invio, e alcuni siti registrano ciò
+ * che si digita. L'elenco è quello di `build_plan` in `apply/fields.py`: un
+ * campo aggiunto lì va aggiunto qui. Condizionata alla prova a vuoto, perché
+ * `DRY_RUN` sta sul PC del worker e la dashboard non lo conosce.
+ */
+function DoveVanno({ link }: { link: string | null }) {
+  if (!link) {
+    return (
+      <p className="text-muted-foreground text-sm">
+        Non c&apos;è un form diretto: il worker non scrive niente, ci si candida a mano.
+      </p>
+    );
+  }
+
+  let url: URL | null = null;
+  try {
+    url = new URL(link);
+  } catch {
+    // Resta `null`: lo dice la riga qui sotto.
+  }
+  if (!url || (url.protocol !== "https:" && url.protocol !== "http:")) {
+    return (
+      <p className="text-destructive text-sm">
+        Il link del form non è un indirizzo valido: non si sa dove andrebbero i tuoi dati.
+      </p>
+    );
+  }
+
+  return (
+    <p className="text-muted-foreground text-sm break-words">
+      {url.protocol === "http:" ? (
+        <span className="text-destructive">
+          Il link non è https: i dati viaggerebbero in chiaro.{" "}
+        </span>
+      ) : null}
+      Salvo prova a vuoto, il worker scrive nel form di{" "}
+      <strong className="text-foreground">{url.host}</strong> (o del sito a cui il link rimanda),
+      prima che tu prema invia: nome, email, telefono, città e paese, profili e portfolio,
+      esperienza, preavviso e disponibilità, RAL attesa, come l&apos;hai saputo, le altre risposte
+      di candidatura (sponsorship, trasferte, trasferimento) e il CV. Solo quello che hai indicato
+      e che il form chiede.
+    </p>
   );
 }
 
