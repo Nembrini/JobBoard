@@ -96,11 +96,17 @@ class _Banca:
 
     def add(self, riga: Any) -> None:
         self.aggiunte.append(riga)
+        if isinstance(riga, ApplicationEvent):
+            # Rileggendo la candidatura il database restituirebbe anche questo.
+            self.get(Application, riga.application_id).events.append(riga)
 
     def flush(self) -> None: ...
 
     def scalar(self, query: Any) -> int:
-        return 0  # i conteggi dei guardrail: nessuna candidatura precedente
+        """Il conteggio del tetto: gli eventi dei tipi nominati dalla query."""
+        parametri = query.compile().params.values()
+        tipi = {t for p in parametri for t in (p if isinstance(p, list) else [p])}
+        return sum(e.event_type in tipi for riga, _ in self.coppie for e in riga.events)
 
     def query(self, *entita: Any) -> _Query:
         return _Query(self.coppie if len(entita) > 1 else [riga for riga, _ in self.coppie])
@@ -611,3 +617,86 @@ def test_la_preparazione_non_sovrascrive_uno_stato_cambiato_nel_frattempo(
     )
     assert riga.status is atteso
     assert len(banca.eventi(ApplicationEventType.PREPARED)) == 1
+
+
+# --- apply_to_job: azienda nuova e tetto giornaliero ------------------------------------------
+
+
+@pytest.fixture
+def prepara(
+    monkeypatch: pytest.MonkeyPatch, banca: _Banca, impostazioni: Settings
+) -> Callable[..., dict[str, Any]]:
+    """``apply_to_job`` in prova a vuoto sulla prima candidatura della banca."""
+    banca.candidatura(
+        1, status=_STATO.APPROVED, submitted_at=None, cv_storage_path="101/cv.pdf", screenshots=[]
+    )
+    monkeypatch.setattr(impostazioni, "dry_run", True)
+    monkeypatch.setattr(
+        handlers, "load_profile", lambda s: SimpleNamespace(reviewed=True, profile=None)
+    )
+    monkeypatch.setattr(handlers, "load_candidate", lambda s: SimpleNamespace(answers=None))
+
+    def esegui(confermata: bool = False) -> dict[str, Any]:
+        payload = {"match_id": 11, "confirmed_new_company": confermata}
+        return handlers.apply_to_job(Contesto(1, TaskType.APPLY, payload, 1, 3))
+
+    return esegui
+
+
+def _evento(tipo: ApplicationEventType, **payload: Any) -> ApplicationEvent:
+    return ApplicationEvent(event_type=tipo, occurred_at=_ADESSO, payload=payload)
+
+
+_PREPARED = ApplicationEventType.PREPARED
+_FALLITA = ApplicationEventType.PREPARE_FAILED
+
+
+@pytest.mark.parametrize("stessa", [True, False], ids=["stessa candidatura", "altra candidatura"])
+@pytest.mark.parametrize(
+    ("evento", "contattata"),
+    [
+        pytest.param(None, False, id="solo un CV"),
+        pytest.param(_evento(_PREPARED, tier="a_auto", dry_run=True), False, id="prova a vuoto"),
+        pytest.param(_evento(_PREPARED, tier="c_manual", dry_run=False), False, id="solo il link"),
+        pytest.param(_evento(_FALLITA, tier="b_assisted"), False, id="form non aperto"),
+        pytest.param(_evento(_PREPARED, tier="b_assisted", dry_run=False), True, id="form aperto"),
+    ],
+)
+def test_un_azienda_e_gia_contattata_solo_se_un_form_e_stato_aperto(
+    evento: ApplicationEvent | None,
+    contattata: bool,
+    stessa: bool,
+    prepara: Callable[..., dict[str, Any]],
+    banca: _Banca,
+) -> None:
+    altra = banca.candidatura(2, status=_STATO.CV_READY, submitted_at=None)
+    if evento:
+        copia = _evento(evento.event_type, **(evento.payload or {}))
+        (banca.coppie[0][0] if stessa else altra).events.append(copia)
+
+    if contattata:
+        prepara()
+        return
+    with pytest.raises(TaskError, match="conferma esplicita") as errore:
+        prepara()
+    assert errore.value.definitivo
+    prepara(confermata=True)
+
+
+def test_un_azienda_con_una_candidatura_spedita_non_chiede_conferma(
+    prepara: Callable[..., dict[str, Any]], banca: _Banca
+) -> None:
+    banca.candidatura(2, status=_STATO.REJECTED)
+    prepara()
+
+
+def test_i_form_falliti_contano_nel_tetto_giornaliero(
+    prepara: Callable[..., dict[str, Any]], banca: _Banca, impostazioni: Settings
+) -> None:
+    """Il browser si e' aperto lo stesso: e' quella l'azione da limitare."""
+    impostazioni.daily_application_cap = 3
+    riga = banca.coppie[0][0]
+    riga.events.extend([_evento(_PREPARED), _evento(_FALLITA)])
+    prepara(confermata=True)
+    with pytest.raises(TaskError, match="tetto giornaliero"):
+        prepara(confermata=True)

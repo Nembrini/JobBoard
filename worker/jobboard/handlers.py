@@ -545,6 +545,24 @@ def generate_cv(ctx: Contesto) -> dict[str, Any]:
 _PREPARABILE = frozenset({ApplicationStatus.APPROVED, ApplicationStatus.NEEDS_HUMAN})
 
 
+def _ha_contattato(candidatura: Application) -> bool:
+    """Se con questa candidatura l'azienda e' gia' stata contattata davvero.
+
+    Vale se e' stata spedita, o se il suo form e' stato aperto e compilato. Non
+    vale un CV generato e mai mandato, ne' un ``PREPARED`` che non ha aperto
+    niente: la prova a vuoto e il Tier C, che da' solo un link. La dashboard
+    decide con la stessa regola se chiedere conferma (``getStatoInvio`` in
+    ``web/src/lib/applications.ts``): cambiandone una, cambia anche l'altra.
+    """
+    return candidatura.submitted_at is not None or any(
+        e.event_type == ApplicationEventType.PREPARED
+        and e.payload is not None
+        and e.payload.get("dry_run") is False
+        and e.payload.get("tier") != ApplicationTier.C_MANUAL.value
+        for e in candidatura.events
+    )
+
+
 @handler(TaskType.APPLY)
 def apply_to_job(ctx: Contesto) -> dict[str, Any]:
     """Prepara la candidatura nel browser: compila il form, fotografa, si ferma (Fase 7).
@@ -555,11 +573,12 @@ def apply_to_job(ctx: Contesto) -> dict[str, Any]:
     a ``needs_human`` — mai a ``submitted``, che lo scrive solo un click nella
     dashboard dopo che l'invio e' avvenuto davvero nel browser.
 
-    Guardrail in ordine: **cap giornaliero** (quante preparazioni oggi, non
-    quanti invii — e' l'azione automatica da limitare), poi **azienda nuova**
-    (la prima verso ogni azienda richiede la conferma esplicita che arriva
-    nel payload). Il **dry-run globale** non blocca: simula, senza aprire un
-    browser ne' contattare il sito dell'ATS.
+    Guardrail in ordine: **cap giornaliero** (quante preparazioni oggi, anche
+    fallite, non quanti invii — e' l'azione automatica da limitare), poi
+    **azienda nuova** (la prima verso ogni azienda richiede la conferma
+    esplicita che arriva nel payload; vedi ``_ha_contattato``). Il **dry-run
+    globale** non blocca: simula, senza aprire un browser ne' contattare il sito
+    dell'ATS.
     """
     match_id = ctx.payload.get("match_id")
     if not isinstance(match_id, int):
@@ -620,7 +639,11 @@ def apply_to_job(ctx: Contesto) -> dict[str, Any]:
                 select(func.count())
                 .select_from(ApplicationEvent)
                 .where(
-                    ApplicationEvent.event_type == ApplicationEventType.PREPARED,
+                    # Anche le preparazioni fallite: il browser si e' aperto sul
+                    # sito dell'azienda lo stesso, ed e' quello che il tetto limita.
+                    ApplicationEvent.event_type.in_(
+                        (ApplicationEventType.PREPARED, ApplicationEventType.PREPARE_FAILED)
+                    ),
                     ApplicationEvent.occurred_at >= mezzanotte,
                 )
             )
@@ -634,37 +657,17 @@ def apply_to_job(ctx: Contesto) -> dict[str, Any]:
             # riparte da zero, ma il task va accodato di nuovo a mano.
             raise TaskError(esito_cap.reason or "tetto giornaliero raggiunto", definitivo=True)
 
-        precedenti_verso_azienda = (
-            session.scalar(
-                select(func.count())
-                .select_from(Application)
-                .join(Match, Match.id == Application.match_id)
-                .join(Job, Job.id == Match.job_id)
-                .where(
-                    Job.company_normalized == job.company_normalized,
-                    Application.id != candidatura.id,
-                    Application.status != ApplicationStatus.DRAFT,
-                )
-            )
-            or 0
+        # Questa candidatura compresa: riaprire un form gia' aperto non chiede
+        # una seconda volta la conferma data la prima.
+        verso_azienda = (
+            session.query(Application)
+            .join(Match, Match.id == Application.match_id)
+            .join(Job, Job.id == Match.job_id)
+            .filter(Job.company_normalized == job.company_normalized)
+            .all()
         )
-        # Un secondo tentativo sulla stessa candidatura (il browser si e'
-        # fermato con un errore, o si vuole riaprire il form) non deve
-        # richiedere la conferma una seconda volta: e' gia' stata data la
-        # prima volta che questa candidatura e' arrivata a ``prepared``.
-        gia_preparata_prima = (
-            session.scalar(
-                select(func.count())
-                .select_from(ApplicationEvent)
-                .where(
-                    ApplicationEvent.application_id == candidatura.id,
-                    ApplicationEvent.event_type == ApplicationEventType.PREPARED,
-                )
-            )
-            or 0
-        ) > 0
         esito_azienda = check_new_company(
-            precedenti_verso_azienda + (1 if gia_preparata_prima else 0),
+            sum(_ha_contattato(c) for c in verso_azienda),
             confirmed=confermata_nuova_azienda,
         )
         if not esito_azienda.ok:
