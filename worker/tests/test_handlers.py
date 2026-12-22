@@ -21,7 +21,14 @@ from pydantic import SecretStr
 from jobboard import handlers
 from jobboard.ai.client import LLMError, LLMResult, LLMTemporaryError, LLMUsage
 from jobboard.config import Settings
-from jobboard.models import Application, ApplicationEvent, Job, LLMUsageLog, Match
+from jobboard.models import (
+    Application,
+    ApplicationEvent,
+    Job,
+    JobRequirements,
+    LLMUsageLog,
+    Match,
+)
 from jobboard.models.enums import (
     ApplicationEventType,
     ApplicationStatus,
@@ -460,11 +467,13 @@ class _Officina:
 
     def __init__(self) -> None:
         self.generati = 0
+        self.tecnologie: list[str] | None = None
         self.caricati: list[str] = []
         self.durante: Callable[[], None] = lambda: None
 
     def generate(self, *args: Any, **kwargs: Any) -> Any:
         self.generati += 1
+        self.tecnologie = kwargs.get("tecnologie_annuncio")
         self.durante()
         return SimpleNamespace(
             pdf=b"",
@@ -551,6 +560,16 @@ def test_una_candidatura_inviata_durante_la_generazione_tiene_il_suo_pdf(
     assert officina.caricati == []
     assert riga.status is _STATO.SUBMITTED
     assert [r.calls for r in banca.aggiunte if isinstance(r, LLMUsageLog)] == [1]
+
+
+def test_il_validatore_riceve_le_tecnologie_dell_annuncio(
+    banca: _Banca, officina: _Officina
+) -> None:
+    """Senza, una tecnologia presa in prestito dall'annuncio passa sul CV."""
+    banca.candidatura(1, status=_STATO.DRAFT, submitted_at=None)
+    banca.coppie[0][1].requirements = JobRequirements(tech_stack=["Kubernetes"])
+    _rigenera()
+    assert officina.tecnologie == ["Kubernetes"]
 
 
 # --- apply_to_job: lo stato segnato in dashboard mentre il form si prepara --------------------

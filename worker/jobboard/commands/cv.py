@@ -83,6 +83,7 @@ def generate_command(
             raise typer.Exit(1)
         profilo = salvato.profile
         gaps = list(match.gaps or [])
+        tecnologie = list(job.requirements.tech_stack) if job.requirements else []
         pool_salvato = load_applicant_info(session)
         pool = pool_salvato.bank if pool_salvato else None
 
@@ -101,6 +102,7 @@ def generate_command(
             gaps=gaps,
             lingua=lingua,
             applicant_info=pool,
+            tecnologie_annuncio=tecnologie,
             settings=settings,
         )
     except GenerationError as exc:

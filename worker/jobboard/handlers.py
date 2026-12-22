@@ -435,6 +435,7 @@ def generate_cv(ctx: Contesto) -> dict[str, Any]:
             )
         profilo = salvato.profile
         gaps = list(match.gaps or [])
+        tecnologie = list(job.requirements.tech_stack) if job.requirements else []
         # Facoltativo: nessuna voce salvata e' un pool vuoto, non un errore. Il
         # prompt lo tratta allo stesso modo (blocco assente se non ci sono voci).
         pool_salvato = load_applicant_info(session)
@@ -452,6 +453,7 @@ def generate_cv(ctx: Contesto) -> dict[str, Any]:
             percorso_locale,
             gaps=gaps,
             applicant_info=pool,
+            tecnologie_annuncio=tecnologie,
             settings=settings,
             avanza=ctx.avanza,
         )
