@@ -171,10 +171,12 @@ class Job(Base, TimestampMixin):
     lang: Mapped[str | None] = mapped_column(String(5))
 
     # --- link e ATS ---
-    url: Mapped[str] = mapped_column(String(1024), nullable=False)
+    #: ``Text``: un link non si puo' tagliare senza romperlo, e JSearch ne manda
+    #: di oltre 1.100 caratteri. Vale anche per ``apply_url`` e ``job_source_link``.
+    url: Mapped[str] = mapped_column(Text, nullable=False)
     #: Vince sempre il link ATS diretto su quello dell'aggregatore: e' l'unico che
     #: abilita l'invio automatico (Tier A).
-    apply_url: Mapped[str | None] = mapped_column(String(1024))
+    apply_url: Mapped[str | None] = mapped_column(Text)
     ats_type: Mapped[AtsType] = enum_column(AtsType, nullable=False, default=AtsType.UNKNOWN)
     ats_board_token: Mapped[str | None] = mapped_column(String(200))
     ats_job_id: Mapped[str | None] = mapped_column(String(200))
@@ -217,7 +219,7 @@ class JobSourceLink(Base):
 
     #: Identificativo dell'annuncio presso quella fonte.
     external_id: Mapped[str] = mapped_column(String(300), nullable=False)
-    url: Mapped[str] = mapped_column(String(1024), nullable=False)
+    url: Mapped[str] = mapped_column(Text, nullable=False)
     fetched_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
     #: Il portale su cui l'annuncio e' pubblicato, quando la fonte e' un

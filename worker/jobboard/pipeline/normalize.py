@@ -12,11 +12,16 @@ un'invenzione che poi filtra via annunci buoni.
 
 from __future__ import annotations
 
+import hashlib
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
-from typing import Any
+from typing import Any, cast
 
+from sqlalchemy import String
+from sqlalchemy.orm import InstrumentedAttribute
+
+from ..models import Job, JobSourceLink
 from ..models.enums import AtsType, ContractType, Seniority, WorkMode
 from ..sources.base import RawJob
 from . import salary as salary_mod
@@ -80,24 +85,27 @@ class NormalizedJob:
 def normalize(job: RawJob) -> NormalizedJob:
     """Traduce un annuncio grezzo nella forma canonica."""
     clean = html_to_text(job.description)
-    title = tidy_title(job.title)
-    (city, region, country), *altri = split_locations(job.location, job.country)
+    title = _fit(tidy_title(job.title), Job.title)
+    company = _fit(job.company.strip(), Job.company)
+    sede, *altri = (_fit_place(p) for p in split_locations(job.location, job.country))
+    city, region, country = sede
+    salary = _salary(job)
 
     return NormalizedJob(
         source=job.source,
         external_id=job.external_id,
         title=title,
-        company=job.company.strip(),
-        company_normalized=normalize_company(job.company),
-        canonical_key=canonical_key(job.company, title, city),
+        company=company,
+        company_normalized=_fit(normalize_company(company), Job.company_normalized),
+        canonical_key=canonical_key(company, title, city),
         content_hash=content_hash(f"{title}\n{clean}"),
         simhash=simhash(clean or title),
-        location_raw=job.location,
+        location_raw=_fit(job.location, Job.location_raw),
         city=city,
         region=region,
         country=country,
         work_mode=work_mode(job, clean),
-        salary=_salary(job),
+        salary=replace(salary, currency=_fit(salary.currency, Job.salary_currency)),
         contract_type=contract_type(job, clean),
         seniority=seniority(job),
         job_family=job_family(title),
@@ -107,13 +115,40 @@ def normalize(job: RawJob) -> NormalizedJob:
         url=job.url,
         apply_url=job.apply_url,
         ats_type=job.ats_type,
-        ats_board_token=job.ats_board_token,
-        ats_job_id=job.ats_job_id,
+        ats_board_token=_fit(job.ats_board_token, Job.ats_board_token),
+        ats_job_id=_fit(job.ats_job_id, Job.ats_job_id),
         posted_at=job.posted_at,
-        publisher=job.publisher,
+        publisher=_fit(job.publisher, JobSourceLink.publisher),
         other_places=tuple(altri),
         raw=job.raw,
     )
+
+
+def _length(colonna: InstrumentedAttribute[Any]) -> int:
+    return cast(int, cast(String, colonna.type).length)
+
+
+def _fit[T: str | None](valore: T, colonna: InstrumentedAttribute[Any]) -> T:
+    """Taglia alla larghezza della colonna, letta dal modello.
+
+    Una stringa troppo lunga fa rifiutare l'INSERT, e il salvataggio è una
+    transazione sola: un annuncio si portava via tutti gli altri.
+    """
+    if not valore:
+        return valore
+    return cast(T, str(valore)[: _length(colonna)].rstrip())
+
+
+def _fit_place(place: Place) -> Place:
+    citta, regione, paese = place
+    return _fit(citta, Job.city), _fit(regione, Job.region), _fit(paese, Job.country)
+
+
+def _or_hash(chiave: str, limite: int) -> str:
+    """Oltre il limite un hash, non il prefisso: troncare farebbe collidere."""
+    if len(chiave) <= limite:
+        return chiave
+    return f"sha256:{hashlib.sha256(chiave.encode()).hexdigest()}"
 
 
 def canonical_key(company: str, title: str, city: str | None) -> str:
@@ -122,7 +157,12 @@ def canonical_key(company: str, title: str, city: str | None) -> str:
     Non include la fonte, ovviamente: serve proprio a far collidere lo stesso
     annuncio visto da fonti diverse.
     """
-    return "|".join((normalize_company(company), normalize_key(title), normalize_key(city)))
+    ruolo = "|".join((normalize_company(company), normalize_key(title)))
+    # Ruolo e città hanno ciascuno il suo tetto: la dedup taglia la chiave
+    # all'ultima barra, e la parte del ruolo non deve dipendere dalla città.
+    spazio_citta = _length(Job.city)
+    spazio_ruolo = _length(Job.canonical_key) - spazio_citta - 1
+    return f"{_or_hash(ruolo, spazio_ruolo)}|{_or_hash(normalize_key(city), spazio_citta)}"
 
 
 # --- titolo -------------------------------------------------------------------

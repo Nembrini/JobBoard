@@ -8,10 +8,12 @@ documenta cosa ciascuna API restituisce davvero.
 from __future__ import annotations
 
 import datetime as dt
+from dataclasses import fields
 from pathlib import Path
 
 import pytest
 
+from jobboard.models import Job, JobSourceLink
 from jobboard.models.enums import AtsType, ContractType, SalaryPeriod, Seniority, WorkMode
 from jobboard.pipeline import dedup
 from jobboard.pipeline import normalize as norm
@@ -587,3 +589,61 @@ def test_non_technical_titles_stay_unclassified() -> None:
     """Meglio nessuna famiglia che una sbagliata: la colonna deve dire il vero."""
     for titolo in ("Trimmer", "Assistant Manager", "Senior Game Producer"):
         assert norm.job_family(titolo) is None
+
+
+# --- lunghezze di colonna -----------------------------------------------------
+
+
+def _lungo(testo: str) -> str:
+    return testo * (5000 // len(testo))
+
+
+def _fuori_misura(annuncio: norm.NormalizedJob) -> list[str]:
+    """Le stringhe che Postgres rifiuterebbe, portandosi via l'intera raccolta."""
+    valori = {campo.name: getattr(annuncio, campo.name) for campo in fields(annuncio)}
+    valori["salary_currency"] = annuncio.salary.currency
+    for i, (citta, regione, paese) in enumerate(annuncio.other_places):
+        valori |= {f"city#{i}": citta, f"region#{i}": regione, f"country#{i}": paese}
+    colonne = dict(Job.__table__.columns) | {
+        "publisher": JobSourceLink.__table__.columns["publisher"]
+    }
+
+    fuori = []
+    for nome, valore in valori.items():
+        colonna = colonne.get(nome.partition("#")[0])
+        limite = getattr(colonna.type, "length", None) if colonna is not None else None
+        if limite and isinstance(valore, str) and len(valore) > limite:
+            fuori.append(f"{nome}: {len(valore)} > {limite}")
+    return fuori
+
+
+def test_nessuna_stringa_supera_la_sua_colonna() -> None:
+    """Un luogo o un titolo smisurato faceva fallire il salvataggio di tutti."""
+    annuncio = _normalized(
+        title=_lungo("Backend Developer "),
+        company=_lungo("Acme "),
+        location=f"{_lungo('Borgo ')}, {_lungo('Contea ')}; {_lungo('Villa ')}, Germany",
+        country="Italia",
+        url="https://example.com/" + "a" * 5000,
+        salary_min=40000,
+        salary_currency=_lungo("euro "),
+        ats_board_token="t" * 5000,
+        ats_job_id="j" * 5000,
+        publisher=_lungo("Portale "),
+    )
+    assert _fuori_misura(annuncio) == []
+    assert _fuori_misura(dedup.merge([annuncio, annuncio], ["MI"])) == []
+    assert len(annuncio.url) == 5020, "un link tagliato non si apre piu'"
+
+
+def test_una_chiave_troppo_lunga_non_fa_collidere_annunci_diversi() -> None:
+    """Oltre i 600 caratteri si passa a un hash: troncare unirebbe ruoli diversi."""
+    azienda, comune = "Acme " * 60, "Sviluppatore " * 29
+    a = norm.canonical_key(azienda, comune + "Java", "Milano")
+    b = norm.canonical_key(azienda, comune + "Python", "Milano")
+    altrove = norm.canonical_key(azienda, comune + "Java", "Roma " * 32)
+
+    assert a != b
+    assert max(len(a), len(b), len(altrove)) <= 600
+    # La dedup taglia la città dopo l'ultima barra: il resto deve restare uguale.
+    assert a.rpartition("|")[0] == altrove.rpartition("|")[0]
