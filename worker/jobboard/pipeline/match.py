@@ -44,6 +44,10 @@ log = logging.getLogger(__name__)
 #: per un processo notturno non è un costo.
 MIN_SECONDS_BETWEEN_CALLS = 4.0
 
+#: Ogni quanti annunci valutati si salva. I punteggi costano una chiamata l'uno:
+#: tenerli tutti in memoria fino in fondo vuol dire ripagarli se la run cade.
+SAVE_EVERY = 10
+
 
 class MatchingError(RuntimeError):
     """Il matching non può partire: manca il profilo o non è stato rivisto."""
@@ -82,13 +86,18 @@ class MatchReport:
     #: coincide sempre con ``stage2_top_n``: la riserva puo' trovare meno annunci a
     #: budget di quanti gliene chiederebbe, e in quel caso il totale e' piu' basso.
     stage2_entered: int = 0
-    #: Id degli annunci valutati che **non avevano gia'** una riga ``match`` prima
-    #: di questo salvataggio. La distingue da ``scored`` perche' il digest (Fase
-    #: 8.3) deve segnalare un annuncio una volta sola: un ``--rescore`` che
-    #: ripassa lo stesso annuncio dalla rubrica non deve generare una seconda
-    #: notifica identica alla prima. Valorizzato da :func:`persist`, resta vuoto
-    #: in dry-run perche' senza scrittura "nuovo" non ha risposta.
+    #: Id degli annunci valutati che **non avevano ancora un punteggio** prima di
+    #: questa run. La distingue da ``scored`` perche' il digest (Fase 8.3) deve
+    #: segnalare un annuncio una volta sola: un ``--rescore`` che ripassa lo
+    #: stesso annuncio dalla rubrica non deve generare una seconda notifica
+    #: identica alla prima. Conta il punteggio e non la riga ``match``, che nasce
+    #: gia' allo Stadio 0: chi ieri era rimasto fuori dai finalisti e oggi viene
+    #: valutato non e' mai stato segnalato. Valorizzato dal salvataggio, resta
+    #: vuoto in dry-run perche' senza scrittura "nuovo" non ha risposta.
     new_job_ids: set[int] = field(default_factory=set)
+    #: ``job_id -> match.id`` dei valutati gia' scritti. Serve ai link del digest:
+    #: ``/annuncio/[id]`` vuole l'id del match, non quello dell'annuncio.
+    match_ids: dict[int, int] = field(default_factory=dict)
 
     @property
     def examined(self) -> int:
@@ -148,7 +157,9 @@ def run_matching(
     report.stage2_entered = len(finalisti)
 
     if use_llm and finalisti:
-        _run_stage2(report, finalisti, profilo, settings, provider, progress)
+        _run_stage2(
+            None if dry_run else session, report, finalisti, profilo, settings, provider, progress
+        )
 
     avanza(progress, 90, "salvataggio")
     if not dry_run:
@@ -214,6 +225,7 @@ def _budgeted_source_job_ids(session: Session, job_ids: Sequence[int]) -> set[in
 
 
 def _run_stage2(
+    session: Session | None,
     report: MatchReport,
     finalisti: Sequence[Ranked],
     profilo: MasterProfile,
@@ -221,6 +233,7 @@ def _run_stage2(
     provider: LLMProvider | None,
     progress: Progress | None,
 ) -> None:
+    """Valuta i finalisti. Senza ``session`` (dry-run) non salva niente per strada."""
     provider = provider or get_provider(settings)
     modello = settings.model_scoring
     ultima = 0.0
@@ -257,6 +270,9 @@ def _run_stage2(
                 model=risultato.usage.model,
             )
         )
+        if session is not None and len(report.scored) % SAVE_EVERY == 0:
+            _persist_scored(session, report)
+            session.commit()
 
 
 def _load_reviewed_profile(
@@ -310,40 +326,43 @@ def _load_reviewed_profile(
 
 def persist(session: Session, report: MatchReport) -> int:
     """Scrive i ``match``, un annuncio per riga. Ritorna quante righe ha toccato."""
-    esistenti = _existing_matches(session, report)
-    # Va letto **prima** dei tre cicli sotto: scrivono dentro lo stesso dizionario
-    # via `_row`, quindi da quel momento in poi non distingue piu' una riga
-    # che c'era gia' da una appena creata in questa stessa run.
-    report.new_job_ids = _new_scored_ids(report.scored, set(esistenti))
-    adesso = dt.datetime.now(dt.UTC)
-    toccate = 0
-
-    for scarto in report.filtered.rejected:
-        _write_rejection(session, esistenti, scarto)
-        toccate += 1
-
     valutati = {s.job.id for s in report.scored}
-    for candidato in report.ranked:
-        if candidato.job.id in valutati:
-            continue
+    fermi = [c for c in report.ranked if c.job.id not in valutati]
+    scarti = report.filtered.rejected
+    esistenti = _existing_matches(session, {s.job.id for s in scarti} | {c.job.id for c in fermi})
+
+    for scarto in scarti:
+        _write_rejection(session, esistenti, scarto)
+    for candidato in fermi:
         _write_stage1(session, esistenti, candidato)
-        toccate += 1
 
-    for valutato in report.scored:
+    _persist_scored(session, report)
+    return len(scarti) + len(fermi) + len(report.scored)
+
+
+def _persist_scored(session: Session, report: MatchReport) -> None:
+    """Scrive i valutati non ancora scritti da un salvataggio precedente della stessa run."""
+    nuovi = [s for s in report.scored if s.job.id not in report.match_ids]
+    esistenti = _existing_matches(session, {s.job.id for s in nuovi})
+    # Va letto **prima** del ciclo sotto, che scrive il punteggio dentro queste
+    # stesse righe: da quel momento in poi sembrerebbero tutte gia' valutate.
+    gia_valutati = {job_id for job_id, riga in esistenti.items() if riga.score is not None}
+    report.new_job_ids |= _new_scored_ids(nuovi, gia_valutati)
+
+    adesso = dt.datetime.now(dt.UTC)
+    for valutato in nuovi:
         _write_stage2(session, esistenti, valutato, adesso)
-        toccate += 1
 
-    session.flush()
-    return toccate
-
-
-def _new_scored_ids(scored: Sequence[Scored], pre_existing_ids: set[int]) -> set[int]:
-    """Quali valutati non avevano gia' una riga ``match``. Pura, per essere testabile senza DB."""
-    return {s.job.id for s in scored if s.job.id not in pre_existing_ids}
+    session.flush()  # solo da qui in poi le righe appena create hanno un id
+    report.match_ids.update({s.job.id: esistenti[s.job.id].id for s in nuovi})
 
 
-def _existing_matches(session: Session, report: MatchReport) -> dict[int, Match]:
-    ids = {r.job.id for r in report.filtered.rejected} | {r.job.id for r in report.ranked}
+def _new_scored_ids(scored: Sequence[Scored], already_scored_ids: set[int]) -> set[int]:
+    """Quali valutati non avevano gia' un punteggio. Pura, per essere testabile senza DB."""
+    return {s.job.id for s in scored if s.job.id not in already_scored_ids}
+
+
+def _existing_matches(session: Session, ids: set[int]) -> dict[int, Match]:
     if not ids:
         return {}
     righe = session.execute(select(Match).where(Match.job_id.in_(ids))).scalars()
