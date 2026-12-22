@@ -45,6 +45,7 @@ from ..models.enums import (
 from ..schemas import MasterProfile
 from ..sources import SearchQuery, SourceError, all_adapter_classes, get_adapter_class
 from ..sources.ats import AtsBoardAdapter
+from ..sources.base import ROMA
 from . import dedup
 from .criteria import load_criteria
 from .dedup import JobGroup, Known, Listing
@@ -253,6 +254,99 @@ def _keywords_from_profile(profile: MasterProfile) -> tuple[str, ...]:
     return tuple(dict.fromkeys([*ordinati, *italiani]))[:_MAX_KEYWORDS]
 
 
+# --- budget giornaliero delle fonti -------------------------------------------
+
+
+def _inizio_giorno(adesso: dt.datetime) -> dt.datetime:
+    """La mezzanotte di Roma del giorno in cui cade ``adesso``."""
+    return adesso.astimezone(ROMA).replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+def _prenota_chiamate(
+    session: Session, sources: Sequence[Source], batch_id: str
+) -> tuple[list[Source], dict[str, Run]]:
+    """Scrive e **conferma** il residuo di oggi prima che parta la prima richiesta.
+
+    Restituisce le fonti da interrogare e le righe ``run`` prenotate, per slug. Una
+    riga scritta a fine raccolta si perdeva con il rollback della run fallita, e il
+    ritentativo rispendeva tutto. Prenotare prima copre anche il processo ucciso a
+    meta' (il budget resta speso) e due processi insieme (il lock sulla fonte li
+    mette in fila). Chi ha finito il budget esce dall'elenco: un esito "ok" a zero
+    chiamate farebbe risultare solo parziale una raccolta in cui il resto e' caduto.
+
+    ponytail: la prenotazione vale per l'intera raccolta, quindi un processo ucciso
+    mentre interroga un'altra fonte brucia il giorno. Se succede, prenotare fonte
+    per fonte dentro ``collect``.
+    """
+    budget: dict[str, int] = {}
+    for source in sources:
+        tetto = source.daily_call_budget
+        # ``all_adapter_classes`` e non ``get_adapter_class``: una riga rimasta senza
+        # adapter deve fallire da sola in ``collect``, non far cadere la raccolta.
+        if tetto is None and (cls := all_adapter_classes().get(source.adapter)):
+            tetto = cls.default_daily_budget
+        if tetto is not None:
+            budget[source.adapter] = tetto
+    a_budget = [s for s in sources if s.adapter in budget]
+    if not a_budget:
+        return list(sources), {}
+
+    session.execute(
+        select(Source.id).where(Source.id.in_([s.id for s in a_budget])).with_for_update()
+    )
+    adesso = utcnow()
+    prenotate: dict[str, Run] = {}
+    esaurite: set[str] = set()
+    for source in a_budget:
+        spese = session.scalar(
+            select(func.coalesce(func.sum(Run.api_calls), 0)).where(
+                Run.source_id == source.id,
+                # La fine, se c'e': una run a cavallo di mezzanotte conta su oggi.
+                func.coalesce(Run.finished_at, Run.started_at) >= _inizio_giorno(adesso),
+            )
+        )
+        residuo = budget[source.adapter] - int(spese or 0)
+        if residuo <= 0:
+            log.warning("%s: budget di oggi gia' speso, riprende domani", source.adapter)
+            esaurite.add(source.adapter)
+            continue
+        riga = Run(
+            batch_id=batch_id,
+            source_id=source.id,
+            status=RunStatus.RUNNING,
+            started_at=adesso,
+            api_calls=residuo,
+        )
+        session.add(riga)
+        prenotate[source.adapter] = riga
+    session.commit()
+    return [s for s in sources if s.adapter not in esaurite], prenotate
+
+
+def _conferma_chiamate(
+    session: Session,
+    prenotate: Mapping[str, Run],
+    esiti: Iterable[SourceOutcome],
+    *,
+    dry_run: bool,
+) -> None:
+    """Sostituisce la prenotazione con le chiamate partite davvero, e conferma.
+
+    Fuori da una prova a vuoto la riga nasce ``failed``: la riscrive
+    :func:`_write_run_rows`, e se quella transazione salta resta la verita'.
+    """
+    if not prenotate:
+        return
+    for esito in esiti:
+        if riga := prenotate.get(esito.slug):
+            riga.api_calls = esito.api_calls
+            riga.finished_at = utcnow()
+            riga.jobs_fetched = esito.fetched
+            riga.status = esito.status if dry_run else RunStatus.FAILED
+            riga.error = esito.error if dry_run else "raccolta interrotta: annunci non salvati"
+    session.commit()
+
+
 # --- raccolta -----------------------------------------------------------------
 
 
@@ -263,6 +357,7 @@ def collect(
     progress: Progress | None = None,
     boards: Sequence[Board] = (),
     noti: Mapping[str, frozenset[str]] | None = None,
+    prenotate: Mapping[str, Run] | None = None,
 ) -> tuple[list[NormalizedJob], list[SourceOutcome]]:
     """Interroga le fonti indicate. Nessuna scrittura sul database.
 
@@ -271,6 +366,9 @@ def collect(
 
     ``boards`` sono le righe della tabella ``board``: ogni adapter ATS riceve le
     seguite del suo tipo, le altre (in pausa, proposte, in attesa) non si leggono.
+
+    ``prenotate`` porta il residuo di oggi delle fonti a budget (vedi
+    :func:`_prenota_chiamate`).
     """
     settings = settings or get_settings()
     raccolti: list[NormalizedJob] = []
@@ -305,6 +403,9 @@ def collect(
             adapter.noti = (
                 (noti or {}).get(source.adapter, frozenset()) if adapter.usa_noti else frozenset()
             )
+            adapter.budget = source.daily_call_budget
+            if riga := (prenotate or {}).get(source.adapter):
+                adapter.residuo = riga.api_calls
 
             with adapter.new_client() as http:
                 try:
@@ -959,7 +1060,12 @@ def ingest(
     dry_run: bool = True,
     progress: Progress | None = None,
 ) -> IngestReport:
-    """Raccolta completa: fonti -> normalizzazione -> dedup -> database."""
+    """Raccolta completa: fonti -> normalizzazione -> dedup -> database.
+
+    **Conferma la sessione** due volte, attorno alle richieste delle fonti a budget:
+    il conteggio delle chiamate deve sopravvivere al rollback di tutto il resto,
+    anche in una prova a vuoto (le richieste partono lo stesso).
+    """
     sources = sync_sources(session)
     attive = [s for s in sources if s.enabled and (not only or s.adapter in set(only))]
     if only:
@@ -972,6 +1078,7 @@ def ingest(
     report = IngestReport(batch_id=str(uuid.uuid4()), query=query, dry_run=dry_run)
 
     boards = list(session.scalars(select(Board)))
+    attive, prenotate = _prenota_chiamate(session, attive, report.batch_id)
     raccolti, report.outcomes = collect(
         attive,
         query,
@@ -979,7 +1086,9 @@ def ingest(
         progress=fascia(progress, 0, 85),
         boards=boards,
         noti=_external_id_noti(session, attive),
+        prenotate=prenotate,
     )
+    _conferma_chiamate(session, prenotate, report.outcomes, dry_run=dry_run)
     avanza(progress, 90, "unisco i duplicati")
     if not dry_run:
         # Prima la scadenza, poi la scrittura: un annuncio appena uscito non deve
@@ -1001,7 +1110,7 @@ def ingest(
         )
         for esito in report.outcomes:
             esito.new = per_fonte[esito.slug]
-        _write_run_rows(session, report, attive)
+        _write_run_rows(session, report, attive, prenotate)
         segna_esito_board(boards, report.outcomes)
         for source in attive:
             ultimo = next((o for o in report.outcomes if o.slug == source.adapter), None)
@@ -1012,23 +1121,29 @@ def ingest(
     return report
 
 
-def _write_run_rows(session: Session, report: IngestReport, sources: Sequence[Source]) -> None:
+def _write_run_rows(
+    session: Session,
+    report: IngestReport,
+    sources: Sequence[Source],
+    prenotate: Mapping[str, Run],
+) -> None:
     per_slug = {s.adapter: s for s in sources}
     fine = utcnow()
     for esito in report.outcomes:
         source = per_slug.get(esito.slug)
-        session.add(
-            Run(
+        riga = prenotate.get(esito.slug)
+        if riga is None:
+            riga = Run(
                 batch_id=report.batch_id,
                 source_id=source.id if source else None,
-                status=esito.status,
                 started_at=fine - dt.timedelta(seconds=esito.elapsed),
-                finished_at=fine,
-                jobs_fetched=esito.fetched,
-                jobs_new=esito.new,
-                jobs_duplicate=esito.duplicate,
                 api_calls=esito.api_calls,
-                error=esito.error,
             )
-        )
+            session.add(riga)
+        riga.status = esito.status
+        riga.finished_at = fine
+        riga.jobs_fetched = esito.fetched
+        riga.jobs_new = esito.new
+        riga.jobs_duplicate = esito.duplicate
+        riga.error = esito.error
     session.flush()

@@ -21,6 +21,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
+from zoneinfo import ZoneInfo
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
@@ -35,6 +36,10 @@ log = logging.getLogger(__name__)
 #: il punto in cui si puo' ancora rimediare: oltre, l'errore arriva da Postgres a
 #: meta' scrittura e si porta via l'intera transazione.
 _MAX_EXTERNAL_ID = 300
+
+#: Il "giorno" dei budget e delle rotazioni e' quello di chi usa il sistema, non UTC
+#: (in tabella le date sono UTC: alle 00:30 di Roma la' e' ancora ieri).
+ROMA = ZoneInfo("Europe/Rome")
 
 
 class SourceError(RuntimeError):
@@ -340,6 +345,10 @@ class HttpClient:
 
     #: Chiamate effettuate, per la riga ``run``.
     calls: int = 0
+    #: Oltre questo valore di ``calls`` non parte piu' niente; ``None`` = nessun limite.
+    #: Sta qui perche' i ritentativi avvengono qui dentro, dove l'adapter non vede:
+    #: con un 503 sull'ultima ricerca partivano 9 richieste su un budget di 6.
+    tetto: int | None = None
     _last_call: float = 0.0
     _client: httpx.Client | None = None
 
@@ -390,6 +399,9 @@ class HttpClient:
     def _send(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
         if self._client is None:
             raise SourceError("HttpClient va usato come context manager")
+        if self.tetto is not None and self.calls >= self.tetto:
+            # ``SourceError`` e non temporaneo: tenacity smette di ritentare.
+            raise SourceError(f"{url}: budget di chiamate esaurito, ritentativo non partito")
 
         self._wait_for_slot()
         self.calls += 1
@@ -458,6 +470,11 @@ class SourceAdapter(ABC):
         #: ``external_id`` gia' in database per questa fonte (anche degli scaduti:
         #: la riga resta). Li passa la raccolta, e solo se ``usa_noti``.
         self.noti: frozenset[str] = frozenset()
+        #: Per le fonti a budget: il tetto del giorno (``source.daily_call_budget``)
+        #: e quante chiamate ne restano oggi. Li passa la raccolta, che e' l'unica a
+        #: leggere il database; ``None`` vale ``default_daily_budget`` per intero.
+        self.budget: int | None = None
+        self.residuo: int | None = None
 
     @abstractmethod
     def fetch(self, query: SearchQuery, http: HttpClient) -> Iterator[RawJob]:
