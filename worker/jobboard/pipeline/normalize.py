@@ -337,11 +337,12 @@ _SENIORITIES = tuple((livello, re.compile(p, re.IGNORECASE)) for livello, p in _
 
 
 #: I gradi dello stesso mestiere: un testo che ne nomina due li accetta entrambi.
-#: Il "mid" da solo conta solo qui, e "Mid-Senior" è un'etichetta sola.
+#: Il "mid" da solo conta solo qui, e "Mid-Senior" è un'etichetta sola. Stage e junior
+#: sono un grado solo: "Junior Internship" è uno stage, non una scelta fra i due.
 _GRADI = tuple(
     re.compile(p, re.IGNORECASE)
     for p in (
-        *(p for v, p in _SENIORITY_PATTERNS if v in (Seniority.INTERN, Seniority.JUNIOR)),
+        "|".join(p for v, p in _SENIORITY_PATTERNS if v in (Seniority.INTERN, Seniority.JUNIOR)),
         *(p for v, p in _SENIORITY_PATTERNS if v is Seniority.SENIOR),
         r"\b(mid(?![- ]?senior)|intermediate|middle)\b",
     )
@@ -363,8 +364,12 @@ def _level(testo: str) -> Seniority | None:
     if (
         sum(bool(grado.search(testo)) for grado in _GRADI) > 1
         or _ALTERNATIVA.search(testo)
-        # "Junior Project Manager": il ruolo non dice il livello.
-        or (Seniority.JUNIOR in livelli and {Seniority.LEAD, Seniority.PRINCIPAL} & set(livelli))
+        # "Junior Project Manager": il ruolo non dice il livello. Lo stage sì.
+        or (
+            Seniority.JUNIOR in livelli
+            and Seniority.INTERN not in livelli
+            and {Seniority.LEAD, Seniority.PRINCIPAL} & set(livelli)
+        )
     ):
         return Seniority.UNKNOWN
     return livelli[0] if livelli else None
