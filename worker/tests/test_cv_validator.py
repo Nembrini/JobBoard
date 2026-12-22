@@ -92,6 +92,8 @@ def _bullet(fonte: str, testo: str, tecnologie: tuple[str, ...] = ()) -> list[Vi
         # Un articolo davanti a un'unita' di tempo e' un numero.
         (FATTURE, "Delivered the billing service in one week."),
         (FATTURE, "Rilasciato il servizio di fatturazione in una settimana."),
+        (SEMPLICE, "Progettato un servizio di fatturazione con assistenza h24."),
+        ("Letta una coppia chiave-valore dal file.", "Built the reader in a two-person team."),
     ],
 )
 def test_una_quantita_inventata_blocca(fonte: str, testo: str) -> None:
@@ -161,6 +163,11 @@ def test_una_quantita_inventata_blocca(fonte: str, testo: str) -> None:
         ("Build ridotta da 12 a 4 minuti.", "Made builds 3x faster."),
         ("Rilasci tre volte a settimana.", "Released 3 times a week."),
         ("Rilasci in un giorno invece di una settimana.", "Released in 1 day, not one week."),
+        # "H24" e' un numero scritto come una sigla, "in coppia" sono due persone.
+        ("Garantita l'assistenza h24 ai clienti.", "Provided 24-hour customer support."),
+        ("Garantita l'assistenza 24 ore su 24.", "Garantita l'assistenza H24."),
+        ("Sviluppo in coppia del servizio.", "Built the service in a two-person team."),
+        ("Practised pair programming on the service.", "Sviluppo in coppia del servizio."),
     ],
 )
 def test_una_quantita_vera_passa(fonte: str, testo: str) -> None:
@@ -367,6 +374,130 @@ def test_un_concetto_messo_fra_le_tecnologie_non_blocca_la_sua_traduzione() -> N
     fonte = "Automatizzate le prove del servizio lato server."
     concetti = ("Testing", "Automation", "Backend")
     assert _bullet(fonte, "Automation and testing of the backend service.", concetti) == []
+
+
+def _competenza(dichiarate: str, annuncio_chiede: str, testo: str) -> list[list[str]]:
+    """Le regole violate da ``testo`` come competenza e nel summary.
+
+    Il profilo dichiara solo ``dichiarate``, separate da virgola, e nient'altro: nel
+    profilo comune PostgreSQL e Docker giustificherebbero meta' delle righe.
+    """
+    voci = dichiarate.split(",")
+    solo = _profilo(
+        skills={"hard": voci, "soft": []},
+        experiences=[
+            {
+                "id": "lavoro-0",
+                "company": "Acme",
+                "role": "Developer",
+                "start": "2022-01",
+                "end": None,
+                "bullets": [],
+            }
+        ],
+    )
+    vuoto: dict[str, Any] = {"summary": "Developer.", "top_keywords": []}
+    vuoto |= {"experience": SOLO_SUMMARY, "skills": {"hard": [], "soft": []}}
+    skill = {"hard": [{"text": testo, "source": voci[0]}], "soft": []}
+    return [
+        [
+            v.regola
+            for v in validate(cv(**vuoto | patch), solo, tecnologie_annuncio=(annuncio_chiede,))
+        ]
+        for patch in ({"skills": skill}, {"summary": f"Developer with {testo} experience."})
+    ]
+
+
+@pytest.mark.parametrize(
+    ("dichiarate", "annuncio_chiede"),
+    [
+        # Un concetto si traduce, e il CV lo scrive come lo scrive l'annuncio.
+        ("Metodologie agili", "Agile"),
+        ("Agile methodologies", "Metodologie Agile"),
+        ("Analisi dati", "Data analysis"),
+        ("Data analysis", "Analisi dei dati"),
+        ("Virtualizzazione", "Virtualization"),
+        ("Controllo di versione", "Version control"),
+        ("Version control", "Versionamento del codice"),
+        ("Fogli di calcolo", "Spreadsheets"),
+        ("Programmazione a oggetti", "Object-oriented programming"),
+        ("Gestione progetti", "Project management"),
+        ("Sicurezza informatica", "Cybersecurity"),
+        ("Strutture dati e algoritmi", "Data structures and algorithms"),
+        ("Ingegneria del software", "Software engineering"),
+        ("Sistemi operativi", "Operating systems"),
+        # La stessa cosa col nome del produttore, o senza.
+        ("Pacchetto Office", "Microsoft Office"),
+        ("Office", "MS Office"),
+        ("Microsoft Office", "Pacchetto Office"),
+        ("Excel", "Microsoft Excel"),
+        ("Kafka", "Apache Kafka"),
+        # Cio' che uno strumento dichiarato e'.
+        ("PostgreSQL", "Relational databases"),
+        ("MySQL", "Database relazionali"),
+        ("MongoDB", "NoSQL"),
+        ("Docker", "Containers"),
+        ("Docker", "Containerizzazione"),
+        ("Kubernetes", "Container orchestration"),
+        # Due nomi in una voce sola.
+        ("HTML,CSS", "HTML/CSS"),
+        ("C#,.NET", "C#/.NET"),
+        ("C,C++", "C/C++"),
+        ("Integrazione continua", "CI/CD"),
+        # Un nome dichiarato, detto con l'attivita' accanto.
+        ("Programmazione Java", "Java programming"),
+        ("Linux", "Amministrazione Linux"),
+        ("AWS", "Cloud computing"),
+        ("Architettura software", "Software architecture"),
+    ],
+)
+def test_una_competenza_vera_passa_come_la_scrive_l_annuncio(
+    dichiarate: str, annuncio_chiede: str
+) -> None:
+    assert _competenza(dichiarate, annuncio_chiede, annuncio_chiede) == [[], []]
+
+
+@pytest.mark.parametrize(
+    ("dichiarate", "annuncio_chiede", "testo"),
+    [
+        ("Docker", "Kubernetes", "Kubernetes"),
+        ("JavaScript", "Java", "Java"),
+        ("Docker", "Container orchestration", "Container orchestration"),
+        ("MongoDB", "Relational databases", "Relational databases"),
+        ("Virtualizzazione", "Containers", "Containers"),
+        # Un concetto non dichiara lo strumento.
+        ("Metodologie agili", "Scrum", "Scrum"),
+        ("Controllo di versione", "Git", "Git"),
+        ("Fogli di calcolo", "Microsoft Excel", "Excel"),
+        ("Analisi dati", "Google Analytics", "Google Analytics"),
+        ("Gestione progetti", "Microsoft Project", "Microsoft Project"),
+        ("Spring", "Spring Security", "Spring Security"),
+        ("Reti informatiche", "Cloud computing", "Cloud computing"),
+        ("JavaScript", "JavaScript/TypeScript", "JavaScript/TypeScript"),
+        ("Java", "Apache Kafka", "Kafka"),
+        ("Docker", "Kubernetes administration", "Kubernetes administration"),
+        ("Analisi dati", "Data engineering", "Data engineering"),
+    ],
+)
+def test_un_nome_proprio_non_dichiarato_blocca(
+    dichiarate: str, annuncio_chiede: str, testo: str
+) -> None:
+    assert _competenza(dichiarate, annuncio_chiede, testo) == [["tecnologia-non-dichiarata"]] * 2
+
+
+@pytest.mark.parametrize(
+    ("voce", "testo"),
+    [
+        ("Microsoft Office", "Built back office tools in Python."),
+        ("Microsoft Office", "Built the Back Office tools in Python."),
+        # Dai pezzi di queste voci uscirebbero tecnologie che stanno in ogni CV.
+        ("A/B testing", "Built a billing service in Python."),
+        ("Client/Server", "Built a billing service for the client."),
+        ("Product design", "Built the billing product in Python."),
+    ],
+)
+def test_un_pezzo_di_una_voce_non_e_la_voce(voce: str, testo: str) -> None:
+    assert _bullet(SEMPLICE, testo, (voce,)) == []
 
 
 def test_una_parola_comune_nel_profilo_non_dichiara_una_tecnologia() -> None:

@@ -46,8 +46,9 @@ risponda a quella domanda e' un'occasione di bloccare un CV corretto.
 
 **Cosa non sa vedere.** Cio' che non e' ne' un numero ne' una tecnologia
 dell'annuncio: un ruolo gonfiato ("led the team"), un risultato senza cifre
-("significantly faster"), una tecnologia che l'annuncio non elenca. E un numero
-vero attaccato al nome sbagliato: da "tre fornitori" passa "three clients".
+("significantly faster"), una tecnologia che l'annuncio non elenca, un concetto che
+non e' un nome proprio ("project management", vedi ``_CONCETTI``). E un numero vero
+attaccato al nome sbagliato: da "tre fornitori" passa "three clients".
 """
 
 from __future__ import annotations
@@ -176,7 +177,7 @@ class Quantita(NamedTuple):
     #: "5+ years", "oltre 5 anni".
     almeno: bool = False
     quasi: bool = False
-    #: Un articolo: nella fonte vale uno, nel CV non e' un numero.
+    #: Un articolo, o "in coppia": nella fonte vale, nel CV non e' un numero.
     articolo: bool = False
 
 
@@ -248,6 +249,8 @@ _FREQUENZA = frozenset(
     _elenco("a al all alla per ogni each every par pro por am im in an la daily weekly monthly")
 )
 _DI = frozenset({"of", "di", "de", "von"})
+#: Lavorare "in coppia" sono due persone, una "coppia chiave-valore" no.
+_IN_DUE = frozenset({("in", "coppia"), ("in", "pairs"), ("pair", "programming")})
 
 _VERSO = frozenset(_elenco("a ad al all alla alle ai to bis auf hasta au aux"))
 _CONNETTIVI = _VERSO | frozenset(
@@ -401,6 +404,8 @@ _LOCUZIONI: tuple[tuple[re.Pattern[str], str], ...] = tuple(
         (r"\b(?:half a dozen|mezza dozzina)\b", " 6 "),
         (r"\bquatre[- ]vingts?\b", " quatrevingt "),
         (r"\bmiles (?=de\b)", " migliaia "),
+        # "H24" sembra una sigla con dentro una cifra, come EC2.
+        (r"\bh24\b", " 24 ore "),
         # Un "2" che e' una versione, come in "OAuth2".
         (r"\boauth[ -]?2(?:\.0)?\b", " oauth2 "),
         # Quantita' che non sembrano numeri. "A third service" non e' una frazione,
@@ -626,6 +631,8 @@ def _quantita(testo: str) -> list[Quantita]:
             prima = token[i - 1] if i else ""
             almeno = almeno or prima in _ALMENO or " ".join(token[max(0, i - 2) : i]) in _ALMENO
             nuova = Quantita(valore, tipi, "", i, fine, almeno=almeno, quasi=prima in _QUASI)
+        elif tuple(token[i : i + 2]) in _IN_DUE:
+            nuova = Quantita(2, frozenset({_ALTRO}), "", i, i + 2, articolo=True)
         elif t in _ARTICOLI and (
             t not in _ARTICOLI_INGLESI or (token[i + 1 : i + 2] and token[i + 1] in _TEMPO)
         ):
@@ -1015,7 +1022,7 @@ _GRAFIE = {
         "sqlserver mssql microsoftsqlserver",
         "rest restful restapi restapis restfulapi restfulapis apirest apirestful",
         "api apis",
-        "database databases datenbank datenbanken db",
+        "database databases datenbank datenbanken db basididati basedidati",
         "html html5",
         "css css3",
         "scikitlearn sklearn",
@@ -1024,16 +1031,45 @@ _GRAFIE = {
         "ml machinelearning apprendimentoautomatico",
         "microservices microservizi microservice microservicios mikroservices",
         "unittesting unittest unittests testunitari testdiunita",
+        "office microsoftoffice msoffice pacchettooffice pacchettomicrosoftoffice suiteoffice "
+        "office365 microsoftoffice365 microsoft365",
+        "relationaldatabase relationaldatabases databaserelazionale databaserelazionali rdbms "
+        "basididatirelazionali relationaledatenbanken basesdedatosrelacionales",
+        "nosql nosqldatabase nosqldatabases databasenosql",
+        "container containers containerization containerisation containerizzazione "
+        "containerisierung contenedores",
+        "cloud cloudcomputing",
+        # Specializzazioni: si traducono, ma vanno dichiarate (vedi ``_CONCETTI``).
+        "softwareengineering ingegneriadelsoftware",
+        "softwarearchitecture architetturasoftware architetturadelsoftware",
+        "embeddedsystems sistemiembedded",
+        "distributedsystems sistemidistribuiti",
+        "containerorchestration orchestrazionecontainer orchestrazionedicontainer "
+        "orchestrazionedeicontainer",
     )
     for grafia in riga.split()
+}
+#: Con o senza il nome di chi lo fa. Un elenco e non "si toglie Microsoft": da
+#: "Microsoft Project" uscirebbe "Project", che sta in ogni CV.
+_GRAFIE |= {
+    f"{casa}{nome}": nome
+    for casa, nomi in (
+        ("apache", "airflow beam camel cassandra flink hadoop hive kafka maven spark tomcat"),
+        ("microsoft", "access excel outlook powerpoint sharepoint teams word"),
+        ("ms", "access excel outlook powerpoint sharepoint teams word"),
+    )
+    for nome in nomi.split()
 }
 #: Cio' che una tecnologia dichiarata rende vero da sola: chi ha PostgreSQL ha SQL.
 _IMPLICA = {
     **dict.fromkeys(
         ("postgresql", "mysql", "mariadb", "sqlserver", "sqlite", "plsql", "tsql"),
-        ("sql", "database"),
+        ("sql", "database", "relationaldatabase"),
     ),
-    **dict.fromkeys(("mongodb", "oracle", "dynamodb", "redis"), ("database",)),
+    "oracle": ("database", "relationaldatabase"),
+    **dict.fromkeys(("mongodb", "dynamodb", "redis", "cassandra"), ("database", "nosql")),
+    **dict.fromkeys(("docker", "podman"), ("container",)),
+    "kubernetes": ("container", "containerorchestration"),
     **dict.fromkeys(("ec2", "s3", "ecs", "eks", "rds", "cloudformation"), ("aws", "cloud")),
     **dict.fromkeys(("aws", "gcp", "azure"), ("cloud",)),
     **dict.fromkeys(("github", "gitlab"), ("git",)),
@@ -1046,19 +1082,82 @@ _IMPLICA = {
 _PAROLE_COMUNI = frozenset(
     _elenco(
         "access ai beam c chef consul dart excel express flask flow go helm hive ia ki less linear "
-        "make nest net next node notion oracle puppet r react rest ruby rust salt scala slack "
-        "spark spring storm swift teams unity vault word"
+        "make nest net next node notion office oracle puppet r react rest ruby rust salt scala "
+        "slack spark spring storm swift teams unity vault word"
     )
 )
-#: Finiscono nello stack estratto dall'annuncio ma non sono nomi propri: si
-#: traducono, e il confronto esatto bloccherebbe una traduzione giusta.
+#: Le parole con cui si scrivono i concetti. Finiscono nello stack estratto
+#: dall'annuncio ma non sono nomi propri: si traducono ("Metodologie agili",
+#: "Agile"), e il confronto esatto bloccherebbe una traduzione giusta.
+#:
+#: Una voce e' un concetto se **tutte** le sue parole stanno qui: poche parole
+#: coprono le combinazioni ("Data analysis", "Analisi dei requisiti"), e basta un nome
+#: proprio a tenerla fuori ("Google Analytics", "Spring Security"). Una parola che e'
+#: anche il nome di un prodotto o di una specializzazione (cloud, embedded, mobile,
+#: machine learning) non si aggiunge: scriverla e' dichiarare di saperla fare.
 _CONCETTI = frozenset(
     _elenco(
         "automation backend debugging frontend fullstack monitoring networking programming "
-        "security software test testing web"
+        "security software test testing web "
+        # Inglese.
+        "administration agile algorithm algorithms analysis analytics application applications "
+        "assurance automated code "
+        "computer control cybersecurity data design development documentation functional "
+        "information integration languages management methodologies methodology methods "
+        "modeling modelling network networks object oop operating optimization oriented pattern "
+        "patterns performance problem processing project protocol protocols quality reporting "
+        "requirements review risk scripting solving spreadsheet spreadsheets statistical "
+        "statistics structures support system systems teamwork technical troubleshooting "
+        "version versioning virtualization visualization "
+        # Italiano.
+        "agili algoritmi amministrazione analisi applicazioni assistenza automatici automazione "
+        "calcolo codice collaudo controllo dati documentazione elaborazione elettronici fogli "
+        "foglio funzionale gestione informatica informatiche informatici integrazione lavoro "
+        "linguaggi metodi metodologia metodologie modellazione monitoraggio oggetti operativi "
+        "orientata ottimizzazione prestazioni problemi progettazione progetti programmazione "
+        "protocolli qualita reportistica requisiti rete reti revisione rischio risoluzione "
+        "sicurezza sistema sistemi statistica strutture sviluppo team tecnica versionamento "
+        "versione versioni virtualizzazione visualizzazione "
+        # Tedesco, spagnolo e francese: gli stessi, dove non coincidono.
+        "agiles analisis analyse betriebssysteme calcul calculo datenanalyse datos desarrollo "
+        "developpement donnees feuilles gestion hojas logiciel methoden methodes metodologias "
+        "objektorientierte objet objetos operativos orientada orientee programacion "
+        "programmation programmierung projektmanagement projets proyectos sistemas "
+        "softwareentwicklung tabellenkalkulation versiones versions versionskontrolle "
+        "versionsverwaltung virtualisation virtualisierung virtualizacion webentwicklung "
+        # Legami.
+        "a ai al and con de dei del delle des di e et for in las of per su the und with y"
     )
 )
 _PAROLA = re.compile(r"[A-Za-z0-9+#]+")
+#: "Java programming" e "Amministrazione Linux" chiedono Java e Linux. Solo parole che
+#: non chiudono il nome di un prodotto: "Spring Security" non e' Spring.
+_ATTIVITA = re.compile(
+    r"^\s*(?:amministrazione|sviluppo|progettazione|programmazione)(?:\s+(?:di|in|con))?\s+"
+    r"|\s+(?:administration|containers|databases?|design|development|programming|scripting)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _nome(voce: str) -> str:
+    """Il nome con cui una voce si confronta, qualunque grafia abbia."""
+    nome = _normalizza_skill(_senza_accenti(voce))
+    return _GRAFIE.get(nome, nome)
+
+
+def _e_un_concetto(voce: str) -> bool:
+    return _CONCETTI.issuperset(_PAROLA.findall(_senza_accenti(voce).lower()))
+
+
+def _nota_a_pezzi(voce: str, note: set[str]) -> bool:
+    """Se il profilo dichiara tutto cio' che la voce nomina, scritto in altro modo.
+
+    "HTML/CSS" da chi ha HTML e CSS, "Java programming" da chi ha Java. I pezzi
+    servono solo ad assolvere, mai a cercare: da "Client/Server" e "Product design"
+    uscirebbero "client" e "product", e bloccherebbero ogni CV che li scrive.
+    """
+    pezzi = _ATTIVITA.sub("", voce).split("/")
+    return all(_nome(p) in note or _e_un_concetto(p) for p in pezzi)
 
 
 def _tecnologie_in(testo: str, *, prosa: bool) -> set[str]:
@@ -1102,6 +1201,9 @@ def _e_un_nome(testo: str, parola: re.Match[str], *, prosa: bool) -> bool:
         return False
     if testo[: parola.start()][-1:] in ("&", "-"):
         return False
+    # "Back Office" e' un ufficio, non la suite.
+    if re.search(r"\b(?:back|front|head) $", testo[: parola.start()], re.IGNORECASE):
+        return False
     if len(parola[0]) > 1 and parola[0].isupper():
         return True
     return not (prosa and re.search(r"(?:^|[.!?]\s+|\n)$", testo[: parola.start()]))
@@ -1125,10 +1227,10 @@ def _verifica_tecnologie(
     """
     # Un elenco scritto da un LLM contiene anche "AWS (EC2, S3)" e "C# / .NET".
     cercate = {
-        _GRAFIE.get(nome, nome): pezzo.strip()
+        nome: pezzo.strip()
         for voce in tecnologie_annuncio
         for pezzo in re.split(r"[(),;]|\s/\s", voce)
-        if (nome := _normalizza_skill(_senza_accenti(pezzo))) and nome not in _CONCETTI
+        if (nome := _nome(pezzo)) and not _e_un_concetto(pezzo)
     }
     if not cercate:
         return []
@@ -1136,14 +1238,17 @@ def _verifica_tecnologie(
     note = _tecnologie_in(_testo_intero(profile, applicant_info), prosa=False)
     for skill in profile.known_skills():
         # ``known_skills`` e' in minuscolo: la voce intera vale comunque.
-        nome = _normalizza_skill(_senza_accenti(skill))
-        note |= {_GRAFIE.get(nome, nome)} | _tecnologie_in(skill, prosa=False)
+        note |= {_nome(skill)} | _tecnologie_in(skill, prosa=False)
     for nota in list(note):
         for implicata in _IMPLICA.get(nota, ()):
             # "aws" implica "cloud" anche quando e' a sua volta implicata da "ec2":
             # per questo la riga di "ec2" le nomina tutte e due.
             note.add(implicata)
-    mancanti = {nome: scritta for nome, scritta in cercate.items() if nome not in note}
+    mancanti = {
+        nome: scritta
+        for nome, scritta in cercate.items()
+        if nome not in note and not _nota_a_pezzi(scritta, note)
+    }
 
     testi = [("summary", cv.summary, True)]
     testi += [(f"top_keywords[{i}]", k, False) for i, k in enumerate(cv.top_keywords)]
