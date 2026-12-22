@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from ..ai.client import LLMError, LLMProvider, get_provider
+from ..ai.client import LLMError, LLMProvider, LLMTemporaryError, get_provider
 from ..ai.embeddings import Embedder, Vector, get_embedder
 from ..ai.rubric import JobAssessment, assess, weighted_total
 from ..config import Settings, get_settings
@@ -48,6 +48,12 @@ MIN_SECONDS_BETWEEN_CALLS = 4.0
 #: Ogni quanti annunci valutati si salva. I punteggi costano una chiamata l'uno:
 #: tenerli tutti in memoria fino in fondo vuol dire ripagarli se la run cade.
 SAVE_EVERY = 10
+
+#: Dopo quanti errori temporanei di fila il modello si considera giù. Ognuno è già
+#: cinque tentativi del client: con una connessione muta sono dieci minuti, e insistere
+#: su tutti i finalisti portava al limite di tempo del worker, che chiude il processo e
+#: fa ripartire il task dalla raccolta.
+MAX_TEMPORARY_ERRORS = 3
 
 
 class MatchingError(RuntimeError):
@@ -80,6 +86,8 @@ class MatchReport:
     output_tokens: int = 0
     #: ``(job_id, messaggio)`` per gli annunci su cui lo Stadio 2 ha fallito. Non
     #: interrompono la run: gli altri trentanove annunci vengono valutati lo stesso.
+    #: Se il modello è giù ci sono anche quelli mai tentati: il loro numero è quello
+    #: che finisce nell'esito del task.
     errors: list[tuple[int, str]] = field(default_factory=list)
     dry_run: bool = True
     persisted: int = 0
@@ -256,6 +264,7 @@ def _run_stage2(
     provider = provider or get_provider(settings)
     modello = settings.model_scoring
     ultima = 0.0
+    temporanei = 0
 
     for indice, candidato in enumerate(finalisti, start=1):
         attesa = MIN_SECONDS_BETWEEN_CALLS - (time.monotonic() - ultima)
@@ -279,8 +288,17 @@ def _run_stage2(
                 report.llm_calls += 1
                 report.input_tokens += exc.usage.input_tokens
                 report.output_tokens += exc.usage.output_tokens
+            temporanei = temporanei + 1 if isinstance(exc, LLMTemporaryError) else 0
+            if temporanei == MAX_TEMPORARY_ERRORS:
+                # Chi resta non prende un punteggio, quindi torna candidato al giro dopo.
+                saltati = finalisti[indice:]
+                log.error("il modello non risponde: %d annunci non tentati", len(saltati))
+                motivo = f"non tentato, il modello non risponde ({exc})"
+                report.errors += [(s.job.id, motivo) for s in saltati]
+                break
             continue
 
+        temporanei = 0
         valutazione = risultato.value
         report.llm_calls += 1
         report.input_tokens += risultato.usage.input_tokens

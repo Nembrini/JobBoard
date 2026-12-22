@@ -1131,6 +1131,63 @@ def test_in_dry_run_una_run_caduta_a_meta_tiene_il_consumo(
     assert db.salvati == set()
 
 
+# --- lo stadio 2 con il modello giu' ------------------------------------------
+
+
+class _AScatti(_Contatore):
+    """Segue un copione, una lettera a chiamata; finito il copione risponde sempre.
+
+    ``v`` valutazione, ``t`` errore temporaneo (503, quota, rete), ``x`` risposta
+    inutilizzabile.
+    """
+
+    def __init__(self, copione: str) -> None:
+        super().__init__()
+        self.copione = copione
+        self.chiamate = 0
+
+    def generate_structured(self, prompt: str, schema: Any, **_: Any) -> Any:
+        esito = self.copione[self.chiamate : self.chiamate + 1]
+        self.chiamate += 1
+        if esito == "t":
+            raise LLMTemporaryError("503 high demand")
+        if esito == "x":
+            raise LLMError("risposta non valida")
+        return super().generate_structured(prompt, schema)
+
+
+def test_con_il_modello_giu_lo_stadio_2_si_ferma(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ogni errore temporaneo e' gia' cinque tentativi, dieci minuti a connessione muta:
+    insistere su tutti portava al limite di tempo, che chiude il processo e rifa' la
+    raccolta. I punteggi gia' ottenuti restano, gli altri annunci tornano domani."""
+    _finge_imbuto(monkeypatch, 20)
+    db = _FakeDb()
+    provider = _AScatti("vv" + "t" * 18)
+    report = _run(db, provider)
+    db.commit()
+
+    assert provider.chiamate == 5
+    assert db.salvati == {1, 2}
+    assert report.new_job_ids == {1, 2}
+    # Sotto lo Stadio 2 ``filters.candidates`` li ripropone al giro dopo.
+    assert {r.job_id for r in db._match() if r.reached_stage == 1} == set(range(3, 21))
+    # E' il numero che finisce in ``task.result``: conta anche i mai tentati.
+    assert [job_id for job_id, _ in report.errors] == list(range(3, 21))
+    assert "503" in report.errors[0][1]
+    assert "non tentato" in report.errors[-1][1]
+
+
+@pytest.mark.parametrize("copione", ["ttvttvtt", "ttxttxtt", "x" * 8])
+def test_errori_sparsi_o_non_temporanei_non_fermano_lo_stadio_2(
+    monkeypatch: pytest.MonkeyPatch, copione: str
+) -> None:
+    """Una risposta, anche inutilizzabile, vuol dire che il modello c'e'."""
+    provider = _AScatti(copione)
+    report = _stadio2(monkeypatch, 10, provider, None)
+    assert provider.chiamate == 10
+    assert len(report.errors) == len(copione) - copione.count("v")
+
+
 # --- il consumo degli annunci andati in errore ------------------------------------
 
 
