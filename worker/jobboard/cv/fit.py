@@ -20,6 +20,7 @@ densita' — meglio un CV vero un po' stretto che uno arioso con un numero falso
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -96,6 +97,7 @@ def fit_to_one_page(
     *,
     lingua: str,
     applicant_info: ApplicantInfoBank | None = None,
+    tecnologie_annuncio: Sequence[str] = (),
     model: str | None = None,
     max_compressioni: int = MAX_COMPRESSIONI,
 ) -> FitReport:
@@ -141,7 +143,12 @@ def fit_to_one_page(
         report.usi.append(risultato.usage)
         report.compressioni += 1
 
-        if violazioni := validate(risultato.value, profile, applicant_info):
+        if violazioni := validate(
+            risultato.value,
+            profile,
+            applicant_info,
+            tecnologie_annuncio=tecnologie_annuncio,
+        ):
             # La compressione ha inventato qualcosa: si scarta *lei*, non il
             # documento. Insistere con un'altra compressione partirebbe da un
             # testo gia' sporco.

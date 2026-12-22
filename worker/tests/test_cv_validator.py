@@ -19,6 +19,7 @@ from typing import Any
 import pytest
 
 from jobboard.ai.validator import Violazione, feedback, numeri, validate
+from jobboard.cv.fit import fit_to_one_page
 from jobboard.cv.generate import GenerationError, generate
 from jobboard.schemas import ApplicantInfoBank, MasterProfile
 from tests.conftest_cv import CV_ONESTO, PROFILO_GREZZO, ProviderFinto, annuncio, cv, profilo
@@ -431,3 +432,20 @@ def test_una_compressione_che_inventa_una_tecnologia_viene_scartata(tmp_path: Pa
         "tecnologia-non-dichiarata"
     ]
     assert risultato.llm_calls == 2
+
+
+def test_il_loop_di_fit_rivalida_con_le_tecnologie_dell_annuncio(tmp_path: Path) -> None:
+    corta = cv(summary="Backend developer, Kubernetes expert.")
+
+    report = fit_to_one_page(
+        ProviderFinto(corta),
+        _cv_lunghissimo(),
+        profilo(),
+        annuncio(),
+        tmp_path / "cv.pdf",
+        lingua="en",
+        tecnologie_annuncio=STACK,
+    )
+
+    assert report.cv == _cv_lunghissimo()
+    assert [v.regola for v in report.compressioni_scartate[0]] == ["tecnologia-non-dichiarata"]
