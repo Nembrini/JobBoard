@@ -103,6 +103,16 @@ class MatchReport:
     def examined(self) -> int:
         return self.filtered.examined
 
+    @property
+    def over_cap(self) -> int:
+        """Quanti superstiti dello Stadio 1 il tetto ha lasciato fuori dalla rubrica.
+
+        Va detto nell'esito: con ``rescore`` il giro dopo riparte dagli stessi in
+        testa, questi tengono il punteggio vecchio e la rivalutazione sembrava
+        completa.
+        """
+        return len(self.ranked) - self.stage2_entered
+
     def above(self, threshold: int) -> list[Scored]:
         """Gli annunci sopra soglia. La soglia è ``MATCH_THRESHOLD``, non una costante qui."""
         return [s for s in self.scored if s.score >= threshold]
