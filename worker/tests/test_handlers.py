@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import importlib
 import ssl
 from collections.abc import Callable, Iterator
 from types import SimpleNamespace
@@ -449,3 +450,145 @@ def test_le_credenziali_mancanti_sono_un_mailerror() -> None:
     vuote = Settings(gmail_address="", gmail_app_password=SecretStr(""))
     with pytest.raises(mailer.MailError, match="GMAIL"):
         mailer.send_html_email(vuote, to_addr="io@x.it", subject="s", html="h", text="t")
+
+
+# --- generate_cv: rigenerare dopo l'approvazione o l'invio ----------------------------------
+
+
+class _Officina:
+    """``generate`` e ``upload`` finti; ``durante`` gira a meta' generazione."""
+
+    def __init__(self) -> None:
+        self.generati = 0
+        self.caricati: list[str] = []
+        self.durante: Callable[[], None] = lambda: None
+
+    def generate(self, *args: Any, **kwargs: Any) -> Any:
+        self.generati += 1
+        self.durante()
+        return SimpleNamespace(
+            pdf=b"",
+            cv=SimpleNamespace(model_dump=dict, top_keywords=[]),
+            lingua="it",
+            fit=SimpleNamespace(compressioni=0, densita=SimpleNamespace(punto=10)),
+            pagine=1,
+            tentativi=1,
+            llm_calls=1,
+            input_tokens=10,
+            output_tokens=5,
+        )
+
+    def upload(self, percorso: str, pdf: Any) -> None:
+        self.caricati.append(percorso)
+
+
+@pytest.fixture
+def officina(monkeypatch: pytest.MonkeyPatch, banca: _Banca) -> _Officina:
+    finta = _Officina()
+    # Per modulo e non per percorso: ``jobboard.cv`` esporta una funzione omonima.
+    modulo = importlib.import_module("jobboard.cv.generate")
+    monkeypatch.setattr(modulo, "generate", finta.generate)
+    monkeypatch.setattr(modulo, "storage_path_for", lambda *a: "101/cv.pdf")
+    monkeypatch.setattr("jobboard.ai.client.get_provider", lambda settings: None)
+    monkeypatch.setattr(handlers, "upload", finta.upload)
+    monkeypatch.setattr(
+        handlers, "load_profile", lambda s: SimpleNamespace(reviewed=True, profile=None)
+    )
+    monkeypatch.setattr(handlers, "load_applicant_info", lambda s: None)
+    return finta
+
+
+def _rigenera() -> dict[str, Any]:
+    return handlers.generate_cv(Contesto(1, TaskType.GENERATE_CV, {"match_id": 11}, 1, 3))
+
+
+@pytest.mark.parametrize(
+    "stato", [_STATO.DRAFT, _STATO.CV_READY, _STATO.APPROVED, _STATO.NEEDS_HUMAN]
+)
+def test_un_cv_rigenerato_prima_dell_invio_torna_da_approvare(
+    stato: ApplicationStatus, banca: _Banca, officina: _Officina
+) -> None:
+    riga = banca.candidatura(1, status=stato, submitted_at=None)
+    _rigenera()
+    assert riga.status is _STATO.CV_READY
+
+
+@pytest.mark.parametrize(
+    "stato",
+    [
+        _STATO.SUBMITTED,
+        _STATO.ACKNOWLEDGED,
+        _STATO.INTERVIEW,
+        _STATO.REJECTED,
+        _STATO.OFFER,
+        _STATO.WITHDRAWN,
+        _STATO.FAILED,
+    ],
+)
+def test_dopo_l_invio_il_cv_non_si_rigenera(
+    stato: ApplicationStatus, banca: _Banca, officina: _Officina
+) -> None:
+    riga = banca.candidatura(1, status=stato)
+    with pytest.raises(TaskError, match="non si rigenera") as errore:
+        _rigenera()
+    assert errore.value.definitivo
+    assert (officina.generati, officina.caricati) == (0, [])
+    assert riga.status is stato
+
+
+def test_una_candidatura_inviata_durante_la_generazione_tiene_il_suo_pdf(
+    banca: _Banca, officina: _Officina
+) -> None:
+    """Fra la lettura e il caricamento passano minuti: basta un click in dashboard."""
+    riga = banca.candidatura(1, status=_STATO.NEEDS_HUMAN, submitted_at=None)
+
+    def spedita() -> None:
+        riga.status = _STATO.SUBMITTED
+
+    officina.durante = spedita
+    with pytest.raises(TaskError, match="non si rigenera"):
+        _rigenera()
+    assert officina.caricati == []
+    assert riga.status is _STATO.SUBMITTED
+    assert [r.calls for r in banca.aggiunte if isinstance(r, LLMUsageLog)] == [1]
+
+
+# --- apply_to_job: lo stato segnato in dashboard mentre il form si prepara --------------------
+
+
+@pytest.mark.parametrize(
+    ("nel_frattempo", "atteso"),
+    [
+        (_STATO.APPROVED, _STATO.NEEDS_HUMAN),
+        (_STATO.NEEDS_HUMAN, _STATO.NEEDS_HUMAN),
+        (_STATO.SUBMITTED, _STATO.SUBMITTED),
+        (_STATO.WITHDRAWN, _STATO.WITHDRAWN),
+        (_STATO.CV_READY, _STATO.CV_READY),
+    ],
+)
+def test_la_preparazione_non_sovrascrive_uno_stato_cambiato_nel_frattempo(
+    nel_frattempo: ApplicationStatus,
+    atteso: ApplicationStatus,
+    banca: _Banca,
+    impostazioni: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    riga = banca.candidatura(
+        1, status=_STATO.APPROVED, submitted_at=None, cv_storage_path="101/cv.pdf", screenshots=[]
+    )
+    monkeypatch.setattr(impostazioni, "dry_run", True)
+    monkeypatch.setattr(
+        handlers, "load_profile", lambda s: SimpleNamespace(reviewed=True, profile=None)
+    )
+    monkeypatch.setattr(handlers, "load_candidate", lambda s: SimpleNamespace(answers=None))
+
+    def avanza(ctx: Contesto, percentuale: int, messaggio: str) -> None:
+        if percentuale == 90:
+            riga.status = nel_frattempo
+
+    monkeypatch.setattr(Contesto, "avanza", avanza)
+    handlers.apply_to_job(
+        Contesto(1, TaskType.APPLY, {"match_id": 11, "confirmed_new_company": True}, 1, 3)
+    )
+    assert riga.status is atteso
+    assert len(banca.eventi(ApplicationEventType.PREPARED)) == 1

@@ -352,6 +352,33 @@ def _segna_run(esito: RunStatus) -> None:
         riga.last_run_status = esito
 
 
+#: Gli stati in cui il CV si puo' ancora riscrivere. Un elenco degli ammessi e non
+#: degli esclusi: uno stato nuovo, finche' nessuno ci pensa, protegge il PDF.
+_CV_RIGENERABILE = frozenset(
+    {
+        ApplicationStatus.DRAFT,
+        ApplicationStatus.CV_READY,
+        ApplicationStatus.APPROVED,
+        ApplicationStatus.NEEDS_HUMAN,
+    }
+)
+
+
+def _cv_bloccato(session: Session, match_id: int) -> str | None:
+    """Perche' il CV di questo match non si puo' rigenerare, o ``None``.
+
+    Dall'invio in poi il PDF nel bucket e' la copia di quello che l'azienda ha
+    ricevuto, e il percorso e' sempre lo stesso: rigenerarlo la cancellerebbe.
+    """
+    candidatura = session.query(Application).filter(Application.match_id == match_id).one_or_none()
+    if candidatura is None or candidatura.status in _CV_RIGENERABILE:
+        return None
+    return (
+        f"la candidatura e' in stato '{candidatura.status.value}': il CV non si rigenera piu', "
+        "perche' sostituirebbe la copia di quello inviato all'azienda"
+    )
+
+
 @handler(TaskType.GENERATE_CV)
 def generate_cv(ctx: Contesto) -> dict[str, Any]:
     """Scrive il CV su misura per un annuncio e lo mette nel bucket (Fase 6).
@@ -384,6 +411,11 @@ def generate_cv(ctx: Contesto) -> dict[str, Any]:
 
     ctx.avanza(5, "leggo annuncio e profilo")
     with session_scope() as session:
+        # Prima di spendere una sola chiamata LLM.
+        bloccato = _cv_bloccato(session, match_id)
+        if bloccato:
+            raise TaskError(bloccato, definitivo=True)
+
         match = session.get(Match, match_id)
         if match is None:
             raise TaskError(f"il match {match_id} non esiste", definitivo=True)
@@ -430,6 +462,24 @@ def generate_cv(ctx: Contesto) -> dict[str, Any]:
         # prompt, non il numero di tentativi.
         raise TaskError(str(exc), definitivo=True) from exc
 
+    # Il consumo si registra prima di caricare: le chiamate sono gia' state fatte,
+    # anche se da qui in poi il documento non arriva da nessuna parte.
+    with session_scope() as session:
+        record_llm_usage(
+            session,
+            purpose=LlmUsagePurpose.CV_TAILOR,
+            model=settings.model_cv,
+            calls=risultato.llm_calls,
+            input_tokens=risultato.input_tokens,
+            output_tokens=risultato.output_tokens,
+            reference_id=match_id,
+        )
+        # Ricontrollato: fra la prima lettura e qui sono passati minuti, e il
+        # caricamento sovrascrive il PDF che nel frattempo puo' essere partito.
+        bloccato = _cv_bloccato(session, match_id)
+    if bloccato:
+        raise TaskError(bloccato, definitivo=True)
+
     ctx.avanza(85, "carico il PDF")
     percorso_remoto = storage_path_for(job.id, profilo)
     upload(percorso_remoto, risultato.pdf)
@@ -442,21 +492,11 @@ def generate_cv(ctx: Contesto) -> dict[str, Any]:
         candidatura.cv_language = risultato.lingua[:5]
         candidatura.cv_fit_iterations = risultato.fit.compressioni
         candidatura.error = None
-        if candidatura.status is ApplicationStatus.DRAFT:
-            # Solo da DRAFT: se la candidatura era gia' approvata o inviata,
-            # rigenerare il CV non deve riportarla indietro nel ciclo di vita.
+        if candidatura.status in _CV_RIGENERABILE:
+            # Anche da "approvata" e da "form aperto": l'approvazione valeva per
+            # il documento di prima, e questo non l'ha ancora letto nessuno.
             candidatura.status = ApplicationStatus.CV_READY
         session.flush()
-
-        record_llm_usage(
-            session,
-            purpose=LlmUsagePurpose.CV_TAILOR,
-            model=settings.model_cv,
-            calls=risultato.llm_calls,
-            input_tokens=risultato.input_tokens,
-            output_tokens=risultato.output_tokens,
-            reference_id=match_id,
-        )
 
         session.add(
             ApplicationEvent(
@@ -498,6 +538,11 @@ def generate_cv(ctx: Contesto) -> dict[str, Any]:
     }
 
 
+#: Gli stati da cui una candidatura si prepara, e gli unici che la preparazione
+#: puo' portare a ``needs_human``.
+_PREPARABILE = frozenset({ApplicationStatus.APPROVED, ApplicationStatus.NEEDS_HUMAN})
+
+
 @handler(TaskType.APPLY)
 def apply_to_job(ctx: Contesto) -> dict[str, Any]:
     """Prepara la candidatura nel browser: compila il form, fotografa, si ferma (Fase 7).
@@ -537,7 +582,7 @@ def apply_to_job(ctx: Contesto) -> dict[str, Any]:
             raise TaskError(
                 f"nessuna candidatura per il match {match_id}: genera prima il CV", definitivo=True
             )
-        if candidatura.status not in (ApplicationStatus.APPROVED, ApplicationStatus.NEEDS_HUMAN):
+        if candidatura.status not in _PREPARABILE:
             # Idempotenza: gia' spedita, respinta in modo definitivo, o non
             # ancora approvata. Un secondo tentativo non cambierebbe niente
             # di questi tre casi, e ritentarlo aprirebbe un browser a vuoto.
@@ -715,7 +760,10 @@ def apply_to_job(ctx: Contesto) -> dict[str, Any]:
         riga.tier = tier
         riga.was_dry_run = settings.dry_run
         riga.error = None
-        riga.status = ApplicationStatus.NEEDS_HUMAN
+        if riga.status in _PREPARABILE:
+            # Riletto adesso: mentre il form si preparava la dashboard puo' averla
+            # segnata come inviata, e riportarla indietro cancellerebbe l'invio.
+            riga.status = ApplicationStatus.NEEDS_HUMAN
         riga.ats_response = {**(riga.ats_response or {}), "prepare": risultato}
         if risultato.get("screenshot_path"):
             riga.screenshots = [*riga.screenshots, risultato["screenshot_path"]]
@@ -754,7 +802,7 @@ def _application_per(session: Session, match_id: int, job: Job) -> Application:
     # ``status`` esplicito e non lasciato al ``default=`` del modello. In
     # SQLAlchemy quel default e' lato Python e lo applica il *flush*: fino ad
     # allora l'attributo vale ``None``, quindi il controllo "promuovi solo se
-    # e' ancora DRAFT" che sta nel chiamante non scattava mai e ogni CV appena
+    # e' uno stato rigenerabile" che sta nel chiamante non scattava mai e ogni CV appena
     # generato restava `draft`. Effetto visibile: il bottone Approva della
     # dashboard non si accendeva.
     #
