@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -109,6 +110,7 @@ def generate(
     gaps: list[str] | None = None,
     lingua: str | None = None,
     applicant_info: ApplicantInfoBank | None = None,
+    tecnologie_annuncio: Sequence[str] = (),
     settings: Settings | None = None,
     max_tentativi: int = MAX_TENTATIVI,
     avanza: object = None,
@@ -118,6 +120,9 @@ def generate(
     ``avanza`` e' l'eventuale callback di progresso della coda
     (``Contesto.avanza``), accettata come ``object`` per non far dipendere questo
     modulo dal modulo della coda; si usa solo se e' chiamabile.
+
+    ``tecnologie_annuncio`` e' lo stack estratto dall'annuncio: il validatore lo usa
+    per riconoscere le tecnologie prese in prestito.
     """
     settings = settings or get_settings()
     lingua = lingua or language_for(job)
@@ -149,7 +154,7 @@ def generate(
         usi.append(risultato.usage)
         cv = risultato.value
 
-        ultime = validate(cv, profile, applicant_info)
+        ultime = validate(cv, profile, applicant_info, tecnologie_annuncio=tecnologie_annuncio)
         if not ultime:
             log.info(
                 "CV generato al tentativo %d: %d bullet, %d parole",
@@ -184,6 +189,22 @@ def generate(
         model=modello,
     )
     usi.extend(fit.usi)
+
+    # ``fit_to_one_page`` rivalida ogni compressione, ma senza le tecnologie
+    # dell'annuncio. Se una ne ha introdotta una, il PDF su disco la contiene: si
+    # ristampa il CV approvato, stringendo e basta. E' lo stesso rimedio del loop
+    # di fit — si scarta la compressione, non il documento.
+    if violazioni := validate(
+        fit.cv, profile, applicant_info, tecnologie_annuncio=tecnologie_annuncio
+    ):
+        log.warning("compressione scartata: %s", violazioni[0])
+        ristampa = fit_to_one_page(
+            provider, cv, profile, job, destinazione, lingua=lingua, max_compressioni=0
+        )
+        ristampa.compressioni = fit.compressioni
+        ristampa.compressioni_scartate = [*fit.compressioni_scartate, violazioni]
+        ristampa.usi = fit.usi
+        fit = ristampa
 
     return GeneratedCV(
         cv=fit.cv,
