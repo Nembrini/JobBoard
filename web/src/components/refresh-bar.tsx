@@ -173,6 +173,10 @@ function riepilogoRaccolta(result: Record<string, unknown>): string {
   // «Rivaluta tutto» si ferma al tetto di chiamate LLM: senza dirlo sembrerebbe completo.
   if (fuori) parti.push(`${fuori} oltre il tetto, non valutati`);
 
+  // Tornano candidati alla prossima raccolta: senza dirlo, un modello giù sembra una giornata magra.
+  const saltati = intero(result.non_valutati);
+  if (saltati) parti.push(`${saltati} non valutati per un errore del modello`);
+
   // Le fonti cadute si nominano: una raccolta magra e una fonte giù si
   // spiegano a vicenda, e senza il nome resterebbe solo la prima metà.
   if (cadute.length) parti.push(`non hanno risposto: ${cadute.join(", ")}`);

@@ -753,6 +753,9 @@ non è un costo.
 Un annuncio su cui la chiamata fallisce viene registrato in `report.errors` e la run
 prosegue: gli altri non devono pagare per uno. `ai/client.py` traduce in `LLMError` anche le
 risposte malformate e gli errori di rete, così una sola risposta rotta non annulla il giro.
+Dopo tre errori temporanei di fila (`MAX_TEMPORARY_ERRORS`) il modello si considera giù e lo
+stadio si ferma: insistere su ogni finalista portava al limite di 115 minuti, che chiude il
+processo e fa ripartire il task dalla raccolta. Chi resta è candidato al giro dopo.
 
 **I punteggi si salvano ogni 10** (`SAVE_EVERY`), insieme al consumo che li ha pagati:
 tenuti in memoria fino in fondo, una run caduta li faceva ripagare tutti.
@@ -1105,6 +1108,10 @@ richiesto che il profilo non cita non può comparire in nessun testo del CV, qua
 dichiari: la regola 3 guarda la provenienza dichiarata, e un nome infilato nella prosa non
 ne ha. La sesta: se il profilo ha esperienze, il CV ne porta almeno una.
 
+La quinta vale per i nomi propri, non per i concetti: «Metodologie agili» si traduce «Agile»,
+e un confronto esatto bocciava CV giusti. Una voce è un concetto solo se tutte le sue parole
+sono generiche (`_CONCETTI`); il prezzo è che un «project management» inventato passa.
+
 Il validatore non vede ciò che non è un numero né una tecnologia dell'annuncio, un ruolo
 gonfiato per esempio: l'approvazione del CV resta una lettura vera.
 
@@ -1220,7 +1227,9 @@ Task Scheduler lancia `jb work --once`, che finisce un attimo dopo aver compilat
 si portava via il browser; con `jb work` sempre acceso succedeva l'opposto: Playwright, mai
 fermato, faceva fallire la candidatura successiva e i PDF dei CV. `prepare_application`
 avvia quindi `apply/browser.py` come processo figlio, ne aspetta l'esito e ritorna; il
-figlio resta vivo finché la finestra è aperta.
+figlio resta vivo finché la finestra è aperta. Se la compilazione cade a metà la finestra resta,
+con i dati già scritti: la candidatura va a `needs_human` col motivo e la coda non ritenta,
+perché ne aprirebbe un'altra.
 
 **Lì si aprono siti di terzi**, su un PC che ha accanto il `.env` e i CV. Chromium parte con
 la sandbox accesa, che Playwright di suo spegne, e apre solo link `http` e `https`: il link
@@ -1272,7 +1281,8 @@ dell'azienda, nome per intero, un pezzo del nome o un nome che è anche una paro
 Si confrontano parole intere: cercato come sottostringa, «Reply» compariva in ogni
 `noreply@`. **Cambia stato solo una prova certa.** Una prova debole, o due candidature che
 né la mail né il titolo del ruolo distinguono, lasciano un evento «Abbinamento incerto»,
-mostrato nella pagina Candidature, e lo stato com'è. Anche le candidature già chiuse restano
+mostrato nella pagina Candidature, e lo stato com'è. Così anche una mail che il modello
+rifiuta di classificare, che altrimenti si ripresenterebbe a ogni controllo. Anche le candidature già chiuse restano
 fra le rivali: senza, una mail su di loro sembrerebbe riguardare l'unica ancora aperta.
 Quello che sfugge è il motivo per cui gli stati si correggono **a mano** dalla stessa pagina.
 

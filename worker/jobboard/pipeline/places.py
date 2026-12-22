@@ -163,7 +163,7 @@ def regioni_di(province: Iterable[str]) -> frozenset[str]:
 
 
 def provincia_di(citta: str | None) -> str | None:
-    """La sigla di un comune ("Vimercate" -> MB). Fra omonimi, la prima in ordine."""
+    """La sigla di un comune ("Monza" -> MB). Fra omonimi, la prima in ordine."""
     sigle = _sigle_del_pezzo(citta or "")
     return min(sigle) if sigle else None
 

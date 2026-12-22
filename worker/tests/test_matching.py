@@ -340,7 +340,7 @@ def test_the_city_filter_can_be_switched_off() -> None:
 
 
 def test_saved_provinces_win_over_the_cv() -> None:
-    contatto = Contact(full_name="Filippo", email="f@example.com", city="Vimercate")
+    contatto = Contact(full_name="Filippo", email="f@example.com", city="Monza")
     salvati = {"preferred_provinces": ["mi", "MB", "LC", "XX", "MB"]}
     criteri = criteria_mod._build(salvati, make_profile(contact=contatto), None)
     assert criteri.provinces == ("MI", "MB", "LC")
@@ -350,7 +350,7 @@ def test_saved_provinces_win_over_the_cv() -> None:
 def test_an_empty_list_falls_back_to_the_province_of_the_cv_city() -> None:
     """Candidate_profile prima del CV, come per le altre soglie."""
     contatto = Contact(full_name="Filippo", email="f@example.com", city="Milano")
-    risposte = CandidateAnswers(full_name="Filippo", email="f@example.com", city="Vimercate")
+    risposte = CandidateAnswers(full_name="Filippo", email="f@example.com", city="Monza")
     criteri = criteria_mod._build(
         {"preferred_provinces": []}, make_profile(contact=contatto), risposte
     )
