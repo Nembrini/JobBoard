@@ -195,6 +195,13 @@ def tidy_title(title: str) -> str:
 
 # --- modalità di lavoro -------------------------------------------------------
 
+#: "Hybrid app", "cloud ibrido": nomi di tecnologie, non il modo di lavorare.
+_TECNOLOGIA_IBRIDA = re.compile(
+    r"\bhybrid[- ](?:mobile|web|apps?|applications?|cloud|framework|search"
+    r"|architectures?|infrastructures?)\b"
+    r"|\b(?:app|applicazione|cloud|mobile|architettura|infrastruttura)\s+ibrid[oa]\b",
+    re.IGNORECASE,
+)
 _HYBRID = re.compile(r"\b(hybrid|ibrid[oa]|misto|part[- ]?remote)\b", re.IGNORECASE)
 _REMOTE = re.compile(
     r"\b(remote|remoto|da remoto|smart[- ]working|telelavoro|work from home)\b",
@@ -206,8 +213,15 @@ _FULL_REMOTE = re.compile(
 #: "Non è previsto il full remote": la negazione sta poco prima, nella stessa
 #: frase. "Senza vincoli di sede" e "nessun obbligo" invece promettono, non negano.
 _NEGAZIONE = re.compile(
-    r"\b(?:non?|not|cannot|can't|isn't"
+    r"\b(?:(?:non?|not)(?!\s+solo\b|\s+only\b|[- ]?code\b)|cannot|\w+n['\u2019]t"
     r"|(?:senza|without|nessun\w*)(?!\s+(?:\w+\s+)?(?:vincol|obblig|limit|problem|constraint)))\b",
+    re.IGNORECASE,
+)
+#: "Lo smart working non è previsto": la negazione può anche seguire.
+_NEGAZIONE_DOPO = re.compile(
+    r"\s*(?:(?:work|working)\s+)?(?:(?:è|e'|is)\s+)?(?:non|not|isn't)\s+(?:(?:è|e'|is)\s+)?"
+    r"(?:previst|possibil|disponibil|consentit|ammess"
+    r"|available|possible|offered|supported|an option)",
     re.IGNORECASE,
 )
 #: "Full remote dopo il primo anno", "riservato ai senior": non vale per tutti, o
@@ -216,13 +230,17 @@ _NEGAZIONE = re.compile(
 _CONDIZIONE = re.compile(r"\s*(?:\w+\s+){0,2}?(?:dopo|after|riservat\w*|reserved)\b", re.IGNORECASE)
 
 
-def _promises_remote(testo: str) -> bool:
-    """``True`` se il testo promette il remoto pieno senza negarlo né condizionarlo."""
+def _dichiara(modalita: re.Pattern[str], testo: str) -> bool:
+    """``True`` se il testo afferma la modalità senza negarla né condizionarla.
+
+    Nel dubbio è ``False``: una modalità sbagliata decide il filtro sul luogo.
+    """
     return any(
         not _NEGAZIONE.search(frase[max(0, m.start() - 40) : m.start()])
+        and not _NEGAZIONE_DOPO.match(frase, m.end())
         and not _CONDIZIONE.match(frase, m.end())
-        for frase in re.split(r"[.\n;:,!?]", testo)
-        for m in _FULL_REMOTE.finditer(frase)
+        for frase in re.split(r"[.\n;:,!?]", _TECNOLOGIA_IBRIDA.sub(" ", testo))
+        for m in modalita.finditer(frase)
     )
 
 
@@ -244,15 +262,19 @@ def work_mode(job: RawJob, description: str) -> WorkMode:
     # JSearch dichiara ``false`` sul 97% degli annunci, anche su quelli che nel
     # testo scrivono "full remote": quel falso non e' un dato, e prenderlo per
     # buono faceva scartare per citta' dei lavori remoti.
-    if job.is_remote is False and not _HYBRID.search(testa) and _promises_remote(description):
+    if (
+        job.is_remote is False
+        and not _dichiara(_HYBRID, testa)
+        and _dichiara(_FULL_REMOTE, description)
+    ):
         return WorkMode.REMOTE
     # Un annuncio marcato remoto che parla di ibrido è ibrido: è il caso comune
     # degli aggregatori, che appiattiscono tutto su una spunta sì/no.
-    if _HYBRID.search(testa):
+    if _dichiara(_HYBRID, testa):
         return WorkMode.HYBRID
     if job.is_remote is True:
-        return WorkMode.HYBRID if _HYBRID.search(description[:1500]) else WorkMode.REMOTE
-    if _REMOTE.search(testa):
+        return WorkMode.HYBRID if _dichiara(_HYBRID, description[:1500]) else WorkMode.REMOTE
+    if _dichiara(_REMOTE, testa):
         return WorkMode.REMOTE
     if _ONSITE.search(testa):
         return WorkMode.ON_SITE
@@ -260,9 +282,9 @@ def work_mode(job: RawJob, description: str) -> WorkMode:
         return WorkMode.ON_SITE
 
     inizio = description[:1500]
-    if _HYBRID.search(inizio):
+    if _dichiara(_HYBRID, inizio):
         return WorkMode.HYBRID
-    if _REMOTE.search(inizio):
+    if _dichiara(_REMOTE, inizio):
         return WorkMode.REMOTE
     return WorkMode.UNKNOWN
 
@@ -271,14 +293,17 @@ def work_mode(job: RawJob, description: str) -> WorkMode:
 
 #: Ordine significativo: si ferma alla prima corrispondenza, e le voci più
 #: specifiche vengono prima. "Full-time internship" è uno stage, non un
-#: indeterminato.
+#: indeterminato. "Contract" da solo viene dopo i tipi dichiarati, altrimenti
+#: "permanent contract" risulta freelance; "full-time" non basta a smentirlo.
 _CONTRACT_PATTERNS: tuple[tuple[ContractType, str], ...] = (
     (ContractType.INTERNSHIP, r"\b(intern|internship|stage|tirocin\w*|praktikum)\b"),
     (ContractType.APPRENTICESHIP, r"\b(apprendistato|apprenticeship|ausbildung)\b"),
-    (ContractType.CONTRACT, r"\b(freelance|contractor|partita iva|p\.? ?iva|b2b|contract)\b"),
+    (ContractType.CONTRACT, r"\b(freelance|contractor|partita iva|p\.? ?iva|b2b)\b"),
     (ContractType.FIXED_TERM, r"\b(fixed[- ]term|temporary|tempo determinato|befristet)\b"),
     (ContractType.PART_TIME, r"\b(part[- ]?time|tempo parziale|teilzeit)\b"),
-    (ContractType.PERMANENT, r"\b(permanent|full[- ]?time|indeterminato|unbefristet|vollzeit)\b"),
+    (ContractType.PERMANENT, r"\b(permanent|indeterminato|unbefristet)\b"),
+    (ContractType.CONTRACT, r"\bcontract\b"),
+    (ContractType.PERMANENT, r"\b(full[- ]?time|vollzeit)\b"),
 )
 
 _CONTRACTS = tuple((tipo, re.compile(p, re.IGNORECASE)) for tipo, p in _CONTRACT_PATTERNS)
@@ -311,6 +336,40 @@ _SENIORITY_PATTERNS: tuple[tuple[Seniority, str], ...] = (
 _SENIORITIES = tuple((livello, re.compile(p, re.IGNORECASE)) for livello, p in _SENIORITY_PATTERNS)
 
 
+#: I gradi dello stesso mestiere: un testo che ne nomina due li accetta entrambi.
+#: Il "mid" da solo conta solo qui, e "Mid-Senior" è un'etichetta sola.
+_GRADI = tuple(
+    re.compile(p, re.IGNORECASE)
+    for p in (
+        *(p for v, p in _SENIORITY_PATTERNS if v in (Seniority.INTERN, Seniority.JUNIOR)),
+        *(p for v, p in _SENIORITY_PATTERNS if v is Seniority.SENIOR),
+        r"\b(mid(?![- ]?senior)|intermediate|middle)\b",
+    )
+)
+#: "Senior/Lead", "Senior or Tech Lead": anche un grado e un ruolo in alternativa.
+_ALTERNATIVA = re.compile(
+    r"\b(?:mid|senior|sr)\.?\s*(?:/|\||\bor\b|\bo\b)\s*(?:(?:tech|team)\s+)?"
+    r"(?:lead|principal|staff|architect)\b",
+    re.IGNORECASE,
+)
+
+
+def _level(testo: str) -> Seniority | None:
+    """Il livello nominato: ``None`` se il testo tace, ``UNKNOWN`` se ne ammette più d'uno.
+
+    ``UNKNOWN`` è l'unico valore che il filtro sul livello non scarta mai.
+    """
+    livelli = [livello for livello, pattern in _SENIORITIES if pattern.search(testo)]
+    if (
+        sum(bool(grado.search(testo)) for grado in _GRADI) > 1
+        or _ALTERNATIVA.search(testo)
+        # "Junior Project Manager": il ruolo non dice il livello.
+        or (Seniority.JUNIOR in livelli and {Seniority.LEAD, Seniority.PRINCIPAL} & set(livelli))
+    ):
+        return Seniority.UNKNOWN
+    return livelli[0] if livelli else None
+
+
 def seniority(job: RawJob) -> Seniority:
     """Livello dichiarato dalla fonte, altrimenti dedotto dal titolo.
 
@@ -318,12 +377,8 @@ def seniority(job: RawJob) -> Seniority:
     scelta di marketing: "Senior" nel titolo di un annuncio che poi chiede due
     anni di esperienza succede di continuo.
     """
-    if job.seniority_hint:
-        for livello, pattern in _SENIORITIES:
-            if pattern.search(job.seniority_hint):
-                return livello
-    for livello, pattern in _SENIORITIES:
-        if pattern.search(job.title):
+    for testo in (job.seniority_hint, job.title):
+        if testo and (livello := _level(testo)):
             return livello
     return Seniority.UNKNOWN
 
@@ -488,9 +543,34 @@ def _salary(job: RawJob) -> salary_mod.Salary:
     return salary_mod.NOT_STATED
 
 
+#: Parole di servizio delle lingue dei mercati cercati, senza quelle che stanno
+#: anche nei nomi di tecnologie ("on", "as": "Ruby on Rails", "Infrastructure as Code").
+_PAROLE_DI_SERVIZIO = frozenset(
+    """
+    the and of to in for with we you our are be will your an
+    il la le di che per con del della dei nel nella un una gli siamo sono
+    der die das und mit für wir sie ist sind ein eine einen zu auf den dem
+    les des et pour avec nous vous est une dans aux
+    el los las y para que
+    de het een en van voor met wij je zijn
+    os um uma com não em do da
+    w z na do się oraz jest dla
+    och att det som för med og til af
+    """.split()  # noqa: SIM905
+)
+#: Sotto queste parole un testo deve mostrare la sua lingua; sopra, basta il modello.
+_TESTO_BREVE = 80
+
+
 def detect_language(text: str) -> str | None:
     """Lingua dell'annuncio: serve al filtro dello Stadio 0 e alla lingua del CV."""
     if len(text) < 40:
+        return None
+    # Il classificatore risponde anche a un elenco di tecnologie, e sicuro di sé
+    # ("Java, Spring Boot, Docker" è tedesco al 99%): la lingua decide lo scarto
+    # e la lingua del CV, quindi senza prove resta ignota.
+    parole = re.findall(r"[^\W\d_]+", text[:4000].lower())
+    if len(parole) < _TESTO_BREVE and len(_PAROLE_DI_SERVIZIO.intersection(parole)) < 2:
         return None
     try:
         import py3langid

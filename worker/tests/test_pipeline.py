@@ -194,6 +194,47 @@ def test_no_signal_means_unknown_not_onsite() -> None:
     assert norm.work_mode(_raw(), "Cerchiamo una persona in gamba.") is WorkMode.UNKNOWN
 
 
+@pytest.mark.parametrize(
+    ("titolo", "descrizione", "atteso"),
+    [
+        # "Hybrid" è una tecnologia, non il modo di lavorare.
+        ("Hybrid App Developer", "", WorkMode.UNKNOWN),
+        ("Hybrid Mobile Developer", "", WorkMode.UNKNOWN),
+        ("Hybrid Cloud Engineer", "", WorkMode.UNKNOWN),
+        ("Sviluppatore app ibrida", "", WorkMode.UNKNOWN),
+        ("Developer", "You will build hybrid apps with Ionic.", WorkMode.UNKNOWN),
+        ("Developer", "Gestione di un cloud ibrido.", WorkMode.UNKNOWN),
+        ("Hybrid App Developer (Remote)", "", WorkMode.REMOTE),
+        ("Cloud Engineer - Hybrid", "", WorkMode.HYBRID),
+        ("Developer", "Hybrid working model, two days in the office.", WorkMode.HYBRID),
+        ("Developer", "Offriamo lavoro ibrido.", WorkMode.HYBRID),
+        # Il remoto negato non è remoto, e non si sa che cosa sia.
+        ("Developer", "Non è previsto lavoro da remoto.", WorkMode.UNKNOWN),
+        ("Developer", "Lo smart working non è previsto.", WorkMode.UNKNOWN),
+        ("Developer", "This is not a remote position.", WorkMode.UNKNOWN),
+        ("Developer", "Remote work is not available.", WorkMode.UNKNOWN),
+        ("Developer", "We don't offer remote work.", WorkMode.UNKNOWN),
+        ("Developer", "This role doesn\u2019t allow remote work.", WorkMode.UNKNOWN),
+        ("Developer", "Smart working non e' previsto.", WorkMode.UNKNOWN),
+        ("Developer (non remoto)", "", WorkMode.UNKNOWN),
+        ("Developer", "No hybrid or remote options.", WorkMode.UNKNOWN),
+        ("Developer", "Non è richiesta esperienza. Lavoro da remoto.", WorkMode.REMOTE),
+        ("Developer", "Smart working senza vincoli di sede.", WorkMode.REMOTE),
+        ("Developer", "Remote, not just on paper.", WorkMode.REMOTE),
+        ("Developer", "Not hybrid: fully remote.", WorkMode.REMOTE),
+    ],
+)
+def test_modalita_tecnologie_ibride_e_remoto_negato(
+    titolo: str, descrizione: str, atteso: WorkMode
+) -> None:
+    assert norm.work_mode(_raw(title=titolo), descrizione) is atteso
+
+
+def test_un_app_ibrida_non_rende_ibrido_un_annuncio_marcato_remoto() -> None:
+    job = _raw(title="Hybrid App Developer", is_remote=True)
+    assert norm.work_mode(job, "We build hybrid applications.") is WorkMode.REMOTE
+
+
 # --- contratto e livello ------------------------------------------------------
 
 
@@ -210,6 +251,27 @@ def test_no_signal_means_unknown_not_onsite() -> None:
 )
 def test_contract_type(suggerimento: str, atteso: ContractType) -> None:
     assert norm.contract_type(_raw(contract_hint=suggerimento), "") is atteso
+
+
+@pytest.mark.parametrize(
+    ("testo", "atteso"),
+    [
+        ("Permanent contract", ContractType.PERMANENT),
+        ("Contract type: permanent", ContractType.PERMANENT),
+        ("permanent full_time", ContractType.PERMANENT),
+        ("Contratto a tempo indeterminato", ContractType.PERMANENT),
+        ("Fixed-term contract", ContractType.FIXED_TERM),
+        ("Temporary contract", ContractType.FIXED_TERM),
+        # "contract" da solo resta il lavoro a contratto, anche a tempo pieno.
+        ("Contract", ContractType.CONTRACT),
+        ("contract full_time", ContractType.CONTRACT),
+        ("Full-time contract", ContractType.CONTRACT),
+        ("Freelance, permanent collaboration", ContractType.CONTRACT),
+    ],
+)
+def test_contract_da_solo_non_batte_il_tipo_dichiarato(testo: str, atteso: ContractType) -> None:
+    assert norm.contract_type(_raw(contract_hint=testo), "") is atteso
+    assert norm.contract_type(_raw(), testo) is atteso
 
 
 def test_a_full_time_internship_is_an_internship() -> None:
@@ -231,6 +293,34 @@ def test_a_full_time_internship_is_an_internship() -> None:
 )
 def test_seniority_from_title(titolo: str, atteso: Seniority) -> None:
     assert norm.seniority(_raw(title=titolo)) is atteso
+
+
+@pytest.mark.parametrize(
+    ("titolo", "atteso"),
+    [
+        # Più livelli ammessi: solo UNKNOWN non scarta nessuno.
+        ("Developer Junior/Senior", Seniority.UNKNOWN),
+        ("Junior or Senior Java Developer", Seniority.UNKNOWN),
+        ("Sviluppatore junior o senior", Seniority.UNKNOWN),
+        ("Java Developer (Junior - Mid - Senior)", Seniority.UNKNOWN),
+        ("Mid/Senior Backend Developer", Seniority.UNKNOWN),
+        ("Stage / Junior Developer", Seniority.UNKNOWN),
+        ("Junior Project Manager", Seniority.UNKNOWN),
+        ("Senior/Lead Developer", Seniority.UNKNOWN),
+        ("Senior or Tech Lead", Seniority.UNKNOWN),
+        # Un livello solo, anche se detto in due modi.
+        ("Senior Tech Lead", Seniority.LEAD),
+        ("Mid-Senior Developer", Seniority.SENIOR),
+        ("Sr. Expert Developer", Seniority.SENIOR),
+    ],
+)
+def test_un_titolo_con_piu_livelli_non_scarta(titolo: str, atteso: Seniority) -> None:
+    assert norm.seniority(_raw(title=titolo)) is atteso
+
+
+def test_anche_il_campo_della_fonte_puo_ammettere_piu_livelli() -> None:
+    job = _raw(title="Senior Developer", seniority_hint="Junior, Senior")
+    assert norm.seniority(job) is Seniority.UNKNOWN
 
 
 def test_the_source_field_beats_the_title() -> None:
@@ -272,6 +362,47 @@ def test_split_location(
 def test_the_declared_country_wins_over_the_text() -> None:
     """Il campo strutturato e' un dato; il testo e' quello che ha scritto qualcuno."""
     assert norm.split_location("Zurich, Germany", "CH")[2] == "CH"
+
+
+# --- lingua -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "testo",
+    [
+        "Java, Spring Boot, Kubernetes, Docker, PostgreSQL",
+        "Python Django REST Kafka Redis AWS Terraform Jenkins",
+        "- Java\n- Spring\n- Hibernate\n- Maven\n- Git\n- Jira\n- Scrum",
+        "Angular, TypeScript, RxJS, NgRx, Jest, Cypress, Webpack",
+        "react node mongodb graphql docker kubernetes aws",
+        "Senior Backend Engineer Java Spring Microservices",
+        "Tech stack: Go, gRPC, Prometheus, Grafana, Helm, ArgoCD",
+        "Ruby on Rails, Infrastructure as Code, Spring in Action",
+    ],
+)
+def test_un_elenco_di_tecnologie_non_ha_una_lingua(testo: str) -> None:
+    """Il classificatore risponde comunque: il primo è "tedesco" al 99%."""
+    assert norm.detect_language(testo) is None
+
+
+@pytest.mark.parametrize(
+    ("testo", "lingua"),
+    [
+        ("Cerchiamo uno sviluppatore Java con esperienza in Spring.", "it"),
+        ("We are looking for a Python developer to join our team.", "en"),
+        ("Wir suchen einen Entwickler mit Erfahrung in Java.", "de"),
+        ("Nous recherchons un développeur Java pour notre équipe.", "fr"),
+        ("Buscamos un desarrollador Java para el equipo de Madrid.", "es"),
+    ],
+)
+def test_una_frase_breve_ha_la_sua_lingua(testo: str, lingua: str) -> None:
+    assert norm.detect_language(testo) == lingua
+
+
+def test_un_testo_lungo_non_ha_bisogno_di_prove() -> None:
+    """Le parole di servizio coprono poche lingue: vale solo per i testi brevi."""
+    testo = "Tapasztalt programozót keresünk budapesti csapatunkba. " * 20
+    assert norm.detect_language(testo) == "hu"
 
 
 # --- retribuzione -------------------------------------------------------------
@@ -347,6 +478,48 @@ def test_forbici_migliaia_e_paghe_giornaliere(
 )
 def test_un_importo_impossibile_resta_non_dichiarato(testo: str) -> None:
     assert sal.parse(testo, default_currency="EUR") == sal.NOT_STATED
+
+
+@pytest.mark.parametrize(
+    ("testo", "minimo", "massimo"),
+    [
+        ("400 a week", 20800, None),
+        ("£400 - £500 per week", 20800, 26000),
+        ("€500/week", 26000, None),
+        ("$1,200 weekly", 62400, None),
+        ("500 € a settimana", 26000, None),
+        ("350 euro lordi alla settimana", 18200, None),
+        ("400 € settimanali", 20800, None),
+    ],
+)
+def test_la_paga_settimanale_va_ad_anno(testo: str, minimo: int, massimo: int | None) -> None:
+    """Il periodo settimanale non esiste: senza, 400 a settimana era una paga oraria."""
+    risultato = sal.parse(testo, default_currency="EUR")
+    assert (risultato.min, risultato.max) == (minimo, massimo)
+    assert risultato.period is SalaryPeriod.YEARLY
+
+
+@pytest.mark.parametrize(
+    ("testo", "minimo", "periodo"),
+    [
+        ("RAL 35k, 40 ore a settimana", 35000, SalaryPeriod.YEARLY),
+        ("1.800 € al mese, 2 giorni a settimana da remoto", 1800, SalaryPeriod.MONTHLY),
+        ("15 €/ora, 37,5 settimanali", 15, SalaryPeriod.HOURLY),
+        ("€45,000, 40 hours per week", 45000, SalaryPeriod.YEARLY),
+        ("$50 an hour, 40h/week", 50, SalaryPeriod.HOURLY),
+        ("£30,000, weekly pay", 30000, SalaryPeriod.YEARLY),
+        ("RAL 35k, reperibilità 150 € a settimana", 35000, SalaryPeriod.YEARLY),
+    ],
+)
+def test_orario_e_giorni_a_settimana_non_sono_una_paga(
+    testo: str, minimo: int, periodo: SalaryPeriod
+) -> None:
+    risultato = sal.parse(testo, default_currency="EUR")
+    assert (risultato.min, risultato.period) == (minimo, periodo)
+
+
+def test_una_ral_scambiata_per_settimanale_resta_non_dichiarata() -> None:
+    assert sal.parse("€30.000 a week") == sal.NOT_STATED
 
 
 def test_il_periodo_dichiarato_dalla_fonte_arriva_al_testo() -> None:
