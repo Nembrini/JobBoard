@@ -17,7 +17,9 @@ import type { MasterProfile } from "@/lib/master-profile";
 const ID = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
 export const applicantInfoItemSchema = z.strictObject({
-  id: z.string().trim().regex(ID, "id non valido: atteso kebab-case").max(120),
+  // Nessun limite di lunghezza, come di là: `jb info add` ricava l'id
+  // dall'etichetta, e un id lungo farebbe sparire l'editor del pool.
+  id: z.string().trim().regex(ID, "id non valido: atteso kebab-case"),
   label: z.string().trim().min(1, "l'etichetta è obbligatoria").max(120),
   text: z.string().trim().min(1, "il testo è obbligatorio").max(2000),
 });

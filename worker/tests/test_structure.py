@@ -9,12 +9,13 @@ danni silenziosi.
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 
 import pytest
 
-from jobboard.ai.client import _to_gemini_schema
+from jobboard.ai.client import LLMResult, LLMUsage, _to_gemini_schema
 from jobboard.cv.extract import ExtractedDocument
-from jobboard.cv.structure import _assign_ids, _normalize, _warnings
+from jobboard.cv.structure import _assign_ids, _normalize, _warnings, structure
 from jobboard.schemas import Bullet, Contact, Experience, MasterProfile, Skills
 
 # --- traduzione dello schema per Gemini --------------------------------------
@@ -255,3 +256,53 @@ def test_an_impossible_month_is_not_accepted() -> None:
 def test_certification_dates_are_normalised_too() -> None:
     data = _normalize({"certifications": [{"issued": "2023", "expires": "12/2026"}]})
     assert data["certifications"][0] == {"issued": "2023-01", "expires": "2026-12"}
+
+
+@pytest.mark.parametrize("sezione", ["experiences", "education"])
+def test_un_anno_di_fine_uguale_a_quello_di_inizio_non_va_a_gennaio(sezione: str) -> None:
+    """«06/2022 - 2022»: la convenzione di gennaio metteva la fine prima
+    dell'inizio e faceva fallire l'intera estrazione. Il mese non e' dichiarato:
+    si tiene il minimo compatibile, senza allungare la durata, e lo si dice."""
+    avvisi: list[str] = []
+    data = _normalize({sezione: [{"start": "06/2022", "end": "2022"}]}, avvisi)
+
+    assert data[sezione][0] == {"start": "2022-06", "end": "2022-06"}
+    assert any("2022-06" in a for a in avvisi), "va controllato a mano: deve comparire"
+
+
+@pytest.mark.parametrize(
+    ("inizio", "fine", "atteso"),
+    [
+        ("06/2022", "2023", "2023-01"),  # anno diverso: resta la convenzione
+        ("2022", "2022", "2022-01"),
+        ("06/2022", "01/2022", "2022-01"),  # un mese scritto non si corregge
+    ],
+)
+def test_le_altre_date_di_fine_restano_come_prima(inizio: str, fine: str, atteso: str) -> None:
+    avvisi: list[str] = []
+    data = _normalize({"experiences": [{"start": inizio, "end": fine}]}, avvisi)
+
+    assert data["experiences"][0]["end"] == atteso
+    assert avvisi == []
+
+
+def test_gli_id_lunghi_si_troncano_restando_unici() -> None:
+    """Un id oltre i 120 caratteri faceva sparire l'editor in dashboard."""
+    voce = {"company": "Azienda dal nome lunghissimo " * 5, "role": "Sviluppatore " * 5}
+    data = _assign_ids({"experiences": [{**voce, "bullets": [{}, {}]}, {**voce, "bullets": [{}]}]})
+
+    ids = [e["id"] for e in data["experiences"]]
+    ids += [b["id"] for e in data["experiences"] for b in e["bullets"]]
+    assert len(set(ids)) == len(ids)
+    assert max(len(i) for i in ids) <= 120
+    assert not any("--" in i for i in ids)
+
+
+def test_l_estrazione_applica_i_tetti_della_dashboard() -> None:
+    risposta = {"contact": {"full_name": "Ada", "phone": "1" * 5000}}
+    provider = SimpleNamespace(
+        generate_json=lambda *a, **k: LLMResult(risposta, LLMUsage("finto", 1, 1))
+    )
+
+    with pytest.raises(ValueError, match="oltre il limite"):
+        structure(_doc(), provider=provider)  # type: ignore[arg-type]

@@ -16,9 +16,17 @@ Da qui due scelte di forma:
 from __future__ import annotations
 
 import re
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 #: Mese in formato ``YYYY-MM``. I CV scrivono "Gen 2022", "01/2022", "2022":
 #: la normalizzazione avviene in fase di estrazione, qui si accetta una sola forma.
@@ -29,6 +37,37 @@ CefrLevel = Literal["A1", "A2", "B1", "B2", "C1", "C2", "native"]
 
 _ID_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 
+#: Gli stessi di ``web/src/lib/master-profile.ts`` (lo verifica
+#: ``test_profilo_gemello_zod``). Sono tetti di sicurezza, non regole editoriali.
+MAX_TESTO = 2000
+MAX_VOCI = 500
+
+#: ``model_validate(dati, context=ALLA_CREAZIONE)`` quando il profilo nasce.
+ALLA_CREAZIONE = {"creazione": True}
+
+
+class _Tetto:
+    """Un limite che vale alla creazione e non alla rilettura.
+
+    Sul database ci sono profili salvati prima che il limite esistesse: applicarlo
+    anche leggendo li renderebbe illeggibili al worker.
+    """
+
+    def __init__(self, massimo: int) -> None:
+        self.massimo = massimo
+
+    def __call__[T: (str, list[Any], None)](self, v: T, info: ValidationInfo) -> T:
+        if v is not None and info.context == ALLA_CREAZIONE and len(v) > self.massimo:
+            raise ValueError(f"oltre il limite di {self.massimo} che la dashboard accetta")
+        return v
+
+
+_TESTO = AfterValidator(_Tetto(MAX_TESTO))
+_VOCI = AfterValidator(_Tetto(MAX_VOCI))
+
+#: Una riga di un elenco.
+Riga = Annotated[str, _TESTO]
+
 
 class _Base(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
@@ -36,29 +75,29 @@ class _Base(BaseModel):
 
 class Contact(_Base):
     full_name: str = Field(min_length=2, max_length=120)
-    email: str | None = None
-    phone: str | None = None
-    city: str | None = None
-    country: str | None = Field(default=None, description="ISO 3166-1 alpha-2")
-    linkedin_url: str | None = None
-    github_url: str | None = None
-    portfolio_url: str | None = None
+    email: Annotated[str | None, _TESTO] = None
+    phone: Annotated[str | None, _TESTO] = None
+    city: Annotated[str | None, _TESTO] = None
+    country: Annotated[str | None, _TESTO] = Field(default=None, description="ISO 3166-1 alpha-2")
+    linkedin_url: Annotated[str | None, _TESTO] = None
+    github_url: Annotated[str | None, _TESTO] = None
+    portfolio_url: Annotated[str | None, _TESTO] = None
 
 
 class Bullet(_Base):
     """Una singola affermazione verificabile, scomposta secondo ACR."""
 
-    id: str = Field(description="Stabile e univoco nel profilo, es. 'acme-be-1'")
+    id: Riga = Field(description="Stabile e univoco nel profilo, es. 'acme-be-1'")
     text: str = Field(min_length=10, max_length=400, description="Il testo come appare nel CV")
     #: Il verbo/azione. La riscrittura puo' cambiarlo, non inventarlo.
-    action: str | None = None
+    action: Annotated[str | None, _TESTO] = None
     #: Contesto: prodotto, team, scala, vincoli.
-    context: str | None = None
+    context: Annotated[str | None, _TESTO] = None
     #: Risultato misurabile, se dichiarato. Un CV senza numeri non li acquisisce
     #: per magia: se qui e' ``None``, il CV generato non puo' inventarne.
-    result: str | None = None
+    result: Annotated[str | None, _TESTO] = None
     #: Tecnologie citate nel bullet, per il matching esatto dello Stadio 1.
-    skills: list[str] = Field(default_factory=list)
+    skills: Annotated[list[Riga], _VOCI] = Field(default_factory=list)
 
     @field_validator("id")
     @classmethod
@@ -69,19 +108,19 @@ class Bullet(_Base):
 
 
 class Experience(_Base):
-    id: str
-    company: str
-    role: str
-    location: str | None = None
+    id: Riga
+    company: Riga
+    role: Riga
+    location: Annotated[str | None, _TESTO] = None
     work_mode: Literal["on_site", "hybrid", "remote", "unknown"] = "unknown"
-    employment_type: str | None = Field(
+    employment_type: Annotated[str | None, _TESTO] = Field(
         default=None, description="Indeterminato, stage, freelance, ..."
     )
     start: YearMonth
     #: ``None`` significa "in corso".
     end: YearMonth | None = None
-    bullets: list[Bullet] = Field(default_factory=list)
-    tech: list[str] = Field(default_factory=list)
+    bullets: Annotated[list[Bullet], _VOCI] = Field(default_factory=list)
+    tech: Annotated[list[Riga], _VOCI] = Field(default_factory=list)
 
     @field_validator("id")
     @classmethod
@@ -98,34 +137,34 @@ class Experience(_Base):
 
 
 class Education(_Base):
-    id: str
-    institution: str
-    degree: str
-    field_of_study: str | None = None
+    id: Riga
+    institution: Riga
+    degree: Riga
+    field_of_study: Annotated[str | None, _TESTO] = None
     start: YearMonth | None = None
     end: YearMonth | None = None
-    grade: str | None = None
-    highlights: list[str] = Field(default_factory=list)
+    grade: Annotated[str | None, _TESTO] = None
+    highlights: Annotated[list[Riga], _VOCI] = Field(default_factory=list)
 
 
 class Project(_Base):
-    id: str
-    name: str
+    id: Riga
+    name: Riga
     description: str = Field(max_length=600)
-    url: str | None = None
-    tech: list[str] = Field(default_factory=list)
+    url: Annotated[str | None, _TESTO] = None
+    tech: Annotated[list[Riga], _VOCI] = Field(default_factory=list)
     #: Distingue i progetti personali da quelli fatti sul lavoro: alcuni annunci
     #: valutano diversamente le due cose.
     context: Literal["personal", "academic", "professional", "open_source"] = "personal"
 
 
 class Certification(_Base):
-    id: str
-    name: str
-    issuer: str | None = None
+    id: Riga
+    name: Riga
+    issuer: Annotated[str | None, _TESTO] = None
     issued: YearMonth | None = None
     expires: YearMonth | None = None
-    credential_url: str | None = None
+    credential_url: Annotated[str | None, _TESTO] = None
 
 
 class LanguageSkill(_Base):
@@ -136,10 +175,10 @@ class LanguageSkill(_Base):
 
 class Skills(_Base):
     #: Tecnologie, strumenti, linguaggi: quelli su cui si fa matching esatto.
-    hard: list[str] = Field(default_factory=list)
+    hard: Annotated[list[Riga], _VOCI] = Field(default_factory=list)
     #: Competenze trasversali. Entrano nel CV generato ma non nel punteggio:
     #: dedurle da una job description produce solo rumore.
-    soft: list[str] = Field(default_factory=list)
+    soft: Annotated[list[Riga], _VOCI] = Field(default_factory=list)
 
 
 class MasterProfile(_Base):
@@ -151,12 +190,12 @@ class MasterProfile(_Base):
     #: Il summary originale. Quello su misura viene rigenerato per ogni annuncio.
     summary: str | None = Field(default=None, max_length=1200)
 
-    experiences: list[Experience] = Field(default_factory=list)
-    education: list[Education] = Field(default_factory=list)
-    projects: list[Project] = Field(default_factory=list)
-    certifications: list[Certification] = Field(default_factory=list)
+    experiences: Annotated[list[Experience], _VOCI] = Field(default_factory=list)
+    education: Annotated[list[Education], _VOCI] = Field(default_factory=list)
+    projects: Annotated[list[Project], _VOCI] = Field(default_factory=list)
+    certifications: Annotated[list[Certification], _VOCI] = Field(default_factory=list)
     skills: Skills = Field(default_factory=Skills)
-    languages: list[LanguageSkill] = Field(default_factory=list)
+    languages: Annotated[list[LanguageSkill], _VOCI] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _unique_ids(self) -> MasterProfile:

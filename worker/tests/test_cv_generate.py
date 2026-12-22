@@ -11,10 +11,19 @@ from pathlib import Path
 
 import pytest
 
+from jobboard.ai.client import LLMTemporaryError
 from jobboard.ai.tailor import LINGUA_PREDEFINITA, TailoredCV, build_prompt, language_for
 from jobboard.ai.validator import feedback, numeri, validate
 from jobboard.cv.generate import GenerationError, file_name, generate, storage_path_for
-from jobboard.cv.render import DENSITA, HEADINGS, build_html, extract_text, page_count
+from jobboard.cv.render import (
+    DENSITA,
+    HEADINGS,
+    build_html,
+    content_pages,
+    extract_text,
+    page_count,
+    render_pdf,
+)
 from jobboard.schemas import ApplicantInfoBank, ApplicantInfoItem
 from tests.conftest_cv import CV_ONESTO, ProviderFinto, annuncio, cv, profilo
 
@@ -418,3 +427,46 @@ def _cv_lunghissimo() -> TailoredCV:
         experience=[{"id": "acme-be", "bullets": riempimento}],
         summary=CV_ONESTO["summary"],
     )
+
+
+class _ProviderCheCadeAccorciando(ProviderFinto):
+    """Genera il CV, poi alla prima compressione il modello non risponde."""
+
+    def generate_structured(self, prompt, schema, **kwargs):  # type: ignore[no-untyped-def]
+        if self.chiamate:
+            raise LLMTemporaryError("503: high demand")
+        return super().generate_structured(prompt, schema, **kwargs)
+
+
+def test_un_errore_del_modello_accorciando_non_butta_il_cv_valido(tmp_path: Path) -> None:
+    """Il CV era gia' generato e validato: si tiene e si stringe."""
+    lungo = _cv_lunghissimo()
+
+    risultato = generate(
+        _ProviderCheCadeAccorciando(lungo), profilo(), annuncio(), tmp_path / "cv.pdf"
+    )
+
+    assert risultato.cv == lungo
+    assert risultato.fit.compressioni == 0
+    assert risultato.fit.densita is not DENSITA[0]
+    assert page_count(tmp_path / "cv.pdf") == risultato.pagine
+
+
+@pytest.mark.parametrize(
+    ("righe", "minimo", "massimo"),
+    [(1, 0.0, 0.04), (50, 0.95, 1.0), (55, 1.0, 1.12)],
+)
+def test_il_contenuto_si_misura_sull_area_dentro_i_margini(
+    tmp_path: Path, righe: int, minimo: float, massimo: float
+) -> None:
+    """Contando i margini una riga sola sulla seconda pagina valeva il 7% di
+    sforamento, oltre la soglia: si chiamava il modello per una riga."""
+    margine = DENSITA[0].margine_mm
+    html = (
+        f"<style>@page{{size:A4;margin:{margine}mm}}body{{margin:0;font:10.5pt/1.4 serif}}"
+        "p{margin:0}</style>" + "<p>riga di prova</p>" * righe
+    )
+
+    misura = content_pages(render_pdf(html, tmp_path / "m.pdf"), margine_mm=margine)
+
+    assert minimo < misura <= massimo

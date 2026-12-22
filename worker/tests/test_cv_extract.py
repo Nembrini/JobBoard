@@ -177,3 +177,24 @@ def test_word_integrity_tolerates_the_odd_long_word() -> None:
     """Una parola lunga legittima non deve far scartare un'estrazione buona."""
     text = " ".join(["parola"] * 30 + ["internazionalizzazione"])
     assert _word_integrity(text) > _MIN_WORD_INTEGRITY
+
+
+@pytest.mark.parametrize(
+    "testo",
+    [
+        "Backend Developer 2019-\n2021",
+        "06/2022-\n2022",
+        "Stage giugno 2022-\n2023",
+        "Acme 2019-\noggi",
+        "Sviluppatore React-\nNative",
+        "Jan-\nMar 2022",
+    ],
+)
+def test_clean_non_fonde_le_date_a_capo(testo: str) -> None:
+    """«2019-⏎2021» diventava «20192021»: una data sbagliata su un CV e' un guasto
+    grave. Si ricuce solo cio' che e' di certo una parola spezzata."""
+    assert _clean(testo) == testo
+
+
+def test_clean_ricuce_anche_le_parole_accentate() -> None:
+    assert _clean("specialità qualit-\nà") == "specialità qualità"

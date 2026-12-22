@@ -247,7 +247,10 @@ def _extract_docx(path: Path) -> ExtractedDocument:
 def _clean(text: str) -> str:
     text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\xa0", " ")
     # I PDF spezzano le parole a fine riga: "svilup-\npato" -> "sviluppato".
-    text = re.sub(r"(\w)-\n(\w)", r"\1\2", text)
+    # Solo lettera-a-capo-minuscola: con ``\w`` "2019-\n2021" diventava
+    # "20192021". Cifre e maiuscole restano com'erano: un testo spezzato si
+    # capisce ancora, una data fusa no.
+    text = re.sub(r"([^\W\d_])-\n([a-zà-öø-ÿ])", r"\1\2", text)
     text = re.sub(r"[ \t]+", " ", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
     return "\n".join(line.strip() for line in text.split("\n")).strip()

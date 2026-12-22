@@ -23,10 +23,20 @@ import { z } from "zod";
  *   arriva come `""`, che di là è una stringa valida di zero caratteri e non
  *   "assente". La differenza conta: `result: ""` significherebbe che il bullet
  *   *ha* un risultato misurabile, e che è vuoto.
+ *
+ * **Zod non deve essere più stretto di quello che il worker rilegge**, altrimenti
+ * un profilo già salvato non si apre e l'editor sparisce. Per questo i limiti
+ * che di là non c'erano sono diventati tetti larghi (`MAX_TESTO`, `MAX_VOCI`,
+ * applicati da Pydantic solo alla creazione), e nome di azienda, ruolo, istituto,
+ * titolo possono essere vuoti: un CV che non li dichiara si completa qui.
  */
 
 const ID = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const ANNO_MESE = /^\d{4}-(0[1-9]|1[0-2])$/;
+
+// Gli stessi di `schemas/profile.py`.
+const MAX_TESTO = 2000;
+const MAX_VOCI = 500;
 
 /** Testo facoltativo: assente, non presente e vuoto. */
 function opzionale(max: number) {
@@ -36,60 +46,64 @@ function opzionale(max: number) {
   );
 }
 
-const idSchema = z.string().trim().regex(ID, "id non valido: atteso kebab-case").max(120);
+const idSchema = z.string().trim().regex(ID, "id non valido: atteso kebab-case").max(MAX_TESTO);
 const annoMese = z.string().trim().regex(ANNO_MESE, "data non valida: attesa nella forma 2024-03");
 const annoMeseOpzionale = z.preprocess(
   (v) => (typeof v === "string" && v.trim() === "" ? null : v),
   annoMese.nullable(),
 );
 
+const riga = z.string().trim().max(MAX_TESTO);
+
 /** Elenco di parole: niente vuote, niente doppioni, ordine conservato. */
 const elenco = (max: number) =>
   z
-    .array(z.string().trim().max(120))
+    .array(riga)
     .max(max)
     .transform((voci) => [...new Set(voci.filter(Boolean))]);
 
 export const contactSchema = z.strictObject({
   full_name: z.string().trim().min(2, "il nome è obbligatorio").max(120),
-  email: opzionale(320),
-  phone: opzionale(40),
-  city: opzionale(120),
+  email: opzionale(MAX_TESTO),
+  phone: opzionale(MAX_TESTO),
+  city: opzionale(MAX_TESTO),
+  // Di norma il codice ISO. L'estrazione a volte scrive "Italia": va mostrato
+  // e corretto, non fatto sparire insieme a tutto l'editor.
   country: z.preprocess(
     (v) => (typeof v === "string" && v.trim() === "" ? null : v),
     z
       .string()
       .trim()
-      .toUpperCase()
-      .regex(/^[A-Z]{2}$/, "codice paese ISO a due lettere, es. IT")
+      .max(MAX_TESTO)
+      .transform((v) => (v.length === 2 ? v.toUpperCase() : v))
       .nullable(),
   ),
-  linkedin_url: opzionale(512),
-  github_url: opzionale(512),
-  portfolio_url: opzionale(512),
+  linkedin_url: opzionale(MAX_TESTO),
+  github_url: opzionale(MAX_TESTO),
+  portfolio_url: opzionale(MAX_TESTO),
 });
 
 export const bulletSchema = z.strictObject({
   id: idSchema,
   text: z.string().trim().min(10, "almeno 10 caratteri").max(400),
-  action: opzionale(200),
-  context: opzionale(400),
-  result: opzionale(200),
-  skills: elenco(40),
+  action: opzionale(MAX_TESTO),
+  context: opzionale(MAX_TESTO),
+  result: opzionale(MAX_TESTO),
+  skills: elenco(MAX_VOCI),
 });
 
 export const experienceSchema = z
   .strictObject({
     id: idSchema,
-    company: z.string().trim().min(1, "azienda obbligatoria").max(200),
-    role: z.string().trim().min(1, "ruolo obbligatorio").max(200),
-    location: opzionale(200),
+    company: riga,
+    role: riga,
+    location: opzionale(MAX_TESTO),
     work_mode: z.enum(["on_site", "hybrid", "remote", "unknown"]),
-    employment_type: opzionale(120),
+    employment_type: opzionale(MAX_TESTO),
     start: annoMese,
     end: annoMeseOpzionale,
-    bullets: z.array(bulletSchema).max(30),
-    tech: elenco(60),
+    bullets: z.array(bulletSchema).max(MAX_VOCI),
+    tech: elenco(MAX_VOCI),
   })
   .refine((e) => !e.end || e.end >= e.start, {
     error: "la data di fine precede quella di inizio",
@@ -98,31 +112,34 @@ export const experienceSchema = z
 
 export const educationSchema = z.strictObject({
   id: idSchema,
-  institution: z.string().trim().min(1, "istituto obbligatorio").max(200),
-  degree: z.string().trim().min(1, "titolo obbligatorio").max(200),
-  field_of_study: opzionale(200),
+  institution: riga,
+  degree: riga,
+  field_of_study: opzionale(MAX_TESTO),
   start: annoMeseOpzionale,
   end: annoMeseOpzionale,
-  grade: opzionale(60),
-  highlights: z.array(z.string().trim().min(1).max(400)).max(20),
+  grade: opzionale(MAX_TESTO),
+  highlights: z
+    .array(riga)
+    .max(MAX_VOCI)
+    .transform((voci) => voci.filter(Boolean)),
 });
 
 export const projectSchema = z.strictObject({
   id: idSchema,
-  name: z.string().trim().min(1, "nome obbligatorio").max(200),
+  name: riga,
   description: z.string().trim().max(600),
-  url: opzionale(512),
-  tech: elenco(40),
+  url: opzionale(MAX_TESTO),
+  tech: elenco(MAX_VOCI),
   context: z.enum(["personal", "academic", "professional", "open_source"]),
 });
 
 export const certificationSchema = z.strictObject({
   id: idSchema,
-  name: z.string().trim().min(1, "nome obbligatorio").max(200),
-  issuer: opzionale(200),
+  name: riga,
+  issuer: opzionale(MAX_TESTO),
   issued: annoMeseOpzionale,
   expires: annoMeseOpzionale,
-  credential_url: opzionale(512),
+  credential_url: opzionale(MAX_TESTO),
 });
 
 export const CEFR = ["A1", "A2", "B1", "B2", "C1", "C2", "native"] as const;
@@ -132,8 +149,14 @@ export const languageSchema = z.strictObject({
     .string()
     .trim()
     .toLowerCase()
-    .regex(/^[a-z]{2,3}$/, "codice lingua ISO 639-1, es. it"),
+    .min(2, "codice lingua ISO 639-1, es. it")
+    .max(3, "codice lingua ISO 639-1, es. it"),
   level: z.enum(CEFR),
+});
+
+export const skillsSchema = z.strictObject({
+  hard: elenco(MAX_VOCI),
+  soft: elenco(MAX_VOCI),
 });
 
 export const masterProfileSchema = z
@@ -141,12 +164,12 @@ export const masterProfileSchema = z
     contact: contactSchema,
     headline: opzionale(120),
     summary: opzionale(1200),
-    experiences: z.array(experienceSchema).max(40),
-    education: z.array(educationSchema).max(20),
-    projects: z.array(projectSchema).max(30),
-    certifications: z.array(certificationSchema).max(30),
-    skills: z.strictObject({ hard: elenco(120), soft: elenco(60) }),
-    languages: z.array(languageSchema).max(15),
+    experiences: z.array(experienceSchema).max(MAX_VOCI),
+    education: z.array(educationSchema).max(MAX_VOCI),
+    projects: z.array(projectSchema).max(MAX_VOCI),
+    certifications: z.array(certificationSchema).max(MAX_VOCI),
+    skills: skillsSchema,
+    languages: z.array(languageSchema).max(MAX_VOCI),
   })
   .superRefine((p, ctx) => {
     const visti = new Set<string>();

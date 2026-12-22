@@ -20,10 +20,11 @@ densita' — meglio un CV vero un po' stretto che uno arioso con un numero falso
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ..ai.client import LLMProvider, LLMUsage
+from ..ai.client import LLMError, LLMProvider, LLMUsage
 from ..ai.tailor import TailoredCV, compress
 from ..ai.validator import Violazione, validate
 from ..models import Job
@@ -82,7 +83,7 @@ def _stampa(
     # se il documento va bene, `content_pages` di quanto sfora — che e' cio' che
     # decide quante parole chiedere di togliere.
     pagine = page_count(destinazione)
-    contenuto = content_pages(destinazione)
+    contenuto = content_pages(destinazione, margine_mm=densita.margine_mm)
     log.debug("densita' %spt: %d pagine (%.2f di contenuto)", densita.punto, pagine, contenuto)
     return pagine, contenuto
 
@@ -96,6 +97,7 @@ def fit_to_one_page(
     *,
     lingua: str,
     applicant_info: ApplicantInfoBank | None = None,
+    tecnologie_annuncio: Sequence[str] = (),
     model: str | None = None,
     max_compressioni: int = MAX_COMPRESSIONI,
 ) -> FitReport:
@@ -122,20 +124,31 @@ def fit_to_one_page(
             )
             break
 
-        risultato = compress(
-            provider,
-            report.cv,
-            profile,
-            job,
-            eccesso=eccesso,
-            lingua=lingua,
-            applicant_info=applicant_info,
-            model=model,
-        )
+        try:
+            risultato = compress(
+                provider,
+                report.cv,
+                profile,
+                job,
+                eccesso=eccesso,
+                lingua=lingua,
+                applicant_info=applicant_info,
+                model=model,
+            )
+        except LLMError as exc:
+            # Il CV che c'e' e' gia' validato: un modello che non risponde non
+            # deve buttarlo. Si passa alla densita', e se non basta esce lungo.
+            log.warning("compressione fallita, tengo il CV precedente: %s", exc)
+            break
         report.usi.append(risultato.usage)
         report.compressioni += 1
 
-        if violazioni := validate(risultato.value, profile, applicant_info):
+        if violazioni := validate(
+            risultato.value,
+            profile,
+            applicant_info,
+            tecnologie_annuncio=tecnologie_annuncio,
+        ):
             # La compressione ha inventato qualcosa: si scarta *lei*, non il
             # documento. Insistere con un'altra compressione partirebbe da un
             # testo gia' sporco.

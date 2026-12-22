@@ -369,8 +369,8 @@ def compress(
         "3. Se non basta, accorcia il summary restando sopra le 45 parole.\n"
         "4. Togli dalle competenze quelle che l'annuncio non chiede.\n\n"
         "Cosa NON fare: riscrivere le frasi che restano, cambiare un `source_id`, "
-        "aggiungere qualcosa che prima non c'era. Le frasi tenute vanno tenute "
-        "identiche.\n\n"
+        "aggiungere qualcosa che prima non c'era, togliere tutte le esperienze. "
+        "Le frasi tenute vanno tenute identiche.\n\n"
         f"### CV attuale\n\n{cv.model_dump_json(indent=2)}"
     )
 

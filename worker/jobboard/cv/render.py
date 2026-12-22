@@ -314,7 +314,7 @@ def page_count(pdf: Path) -> int:
         documento.close()
 
 
-def content_pages(pdf: Path) -> float:
+def content_pages(pdf: Path, *, margine_mm: float) -> float:
     """Quanto contenuto c'e', misurato in pagine, con la frazione finale.
 
     Il conteggio delle pagine dice "due" sia per un CV che sfora di tre righe sia
@@ -325,6 +325,10 @@ def content_pages(pdf: Path) -> float:
 
     Si misura quanto e' occupata **l'ultima** pagina, guardando dove arriva
     l'ultima riga di testo. Due pagine con l'ultima piena al 5% valgono 1.05.
+
+    La frazione e' sull'area **dentro i margini**: contandoli, una pagina piena
+    valeva 0.94 e una riga sola 0.08, cioe' abbastanza da far chiamare il modello
+    per accorciare una riga.
     """
     import pypdfium2 as pdfium
 
@@ -345,7 +349,9 @@ def content_pages(pdf: Path) -> float:
         # L'origine del PDF e' in basso a sinistra: il testo piu' in basso ha la
         # `bottom` minima, e quanto e' occupata la pagina si misura da li' in su.
         piu_in_basso = float(min(testo.get_rect(i)[1] for i in range(rettangoli)))
-        occupata = max(0.0, min(1.0, (altezza - piu_in_basso) / altezza))
+        margine = margine_mm * 72 / 25.4  # il PDF misura in punti
+        occupata = (altezza - margine - piu_in_basso) / (altezza - 2 * margine)
+        occupata = max(0.0, min(1.0, occupata))
         return (pagine - 1) + occupata
     finally:
         documento.close()

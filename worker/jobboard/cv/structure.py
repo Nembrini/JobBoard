@@ -16,6 +16,7 @@ from typing import Any
 
 from ..ai import LLMProvider, LLMUsage, get_provider
 from ..schemas import MasterProfile
+from ..schemas.profile import ALLA_CREAZIONE
 from .extract import ExtractedDocument
 
 log = logging.getLogger(__name__)
@@ -52,6 +53,10 @@ Struttura questo CV. La lingua del documento e' {language}.
 
 _SLUG_STRIP = re.compile(r"[^a-z0-9]+")
 
+#: La dashboard ha avuto per mesi un limite di 120 sugli id: 100 lascia posto ai
+#: suffissi dei bullet e dei doppioni.
+_MAX_SLUG = 100
+
 
 def structure(
     document: ExtractedDocument,
@@ -80,12 +85,13 @@ def structure(
         result.usage.output_tokens,
     )
 
-    data = _assign_ids(_normalize(result.value))
-    profile = MasterProfile.model_validate(data)
-    return profile, _warnings(profile, document), result.usage
+    avvisi: list[str] = []
+    data = _assign_ids(_normalize(result.value, avvisi))
+    profile = MasterProfile.model_validate(data, context=ALLA_CREAZIONE)
+    return profile, avvisi + _warnings(profile, document), result.usage
 
 
-def _normalize(data: dict[str, Any]) -> dict[str, Any]:
+def _normalize(data: dict[str, Any], avvisi: list[str] | None = None) -> dict[str, Any]:
     """Ritocchi di forma che non alterano i fatti.
 
     Solo cose che il CV generato non deve ereditare dall'impaginazione
@@ -102,9 +108,27 @@ def _normalize(data: dict[str, Any]) -> dict[str, Any]:
         for item in data.get(key) or []:
             if not isinstance(item, dict):
                 continue
+            fine_scritta = item.get("end")
             for field in fields:
                 if field in item:
                     item[field] = _normalize_month(item[field])
+            inizio, fine = item.get("start"), item.get("end")
+            # «06/2022 - 2022»: gennaio metterebbe la fine prima dell'inizio. Il
+            # mese non c'e'; il minimo compatibile con quanto dichiarato e' quello
+            # di inizio, che non allunga la durata. Va comunque controllato.
+            if (
+                isinstance(fine_scritta, str)
+                and isinstance(inizio, str)
+                and fine == f"{fine_scritta.strip()}-01"
+                and inizio[:4] == fine_scritta.strip()
+                and inizio > fine
+            ):
+                item["end"] = inizio
+                if avvisi is not None:
+                    avvisi.append(
+                        f"data di fine senza mese ({fine_scritta.strip()}) nello stesso anno "
+                        f"dell'inizio: ho usato {inizio}, controllala"
+                    )
     return data
 
 
@@ -162,7 +186,7 @@ def _normalize_month(value: Any) -> Any:
 def _slug(*parts: str, fallback: str) -> str:
     raw = "-".join(p for p in parts if p)
     ascii_only = unicodedata.normalize("NFKD", raw).encode("ascii", "ignore").decode()
-    slug = _SLUG_STRIP.sub("-", ascii_only.lower()).strip("-")
+    slug = _SLUG_STRIP.sub("-", ascii_only.lower())[:_MAX_SLUG].strip("-")
     return slug or fallback
 
 

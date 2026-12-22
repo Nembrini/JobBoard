@@ -195,25 +195,10 @@ def generate(
         destinazione,
         lingua=lingua,
         applicant_info=applicant_info,
+        tecnologie_annuncio=tecnologie_annuncio,
         model=modello,
     )
     usi.extend(fit.usi)
-
-    # ``fit_to_one_page`` rivalida ogni compressione, ma senza le tecnologie
-    # dell'annuncio. Se una ne ha introdotta una, il PDF su disco la contiene: si
-    # ristampa il CV approvato, stringendo e basta. E' lo stesso rimedio del loop
-    # di fit — si scarta la compressione, non il documento.
-    if violazioni := validate(
-        fit.cv, profile, applicant_info, tecnologie_annuncio=tecnologie_annuncio
-    ):
-        log.warning("compressione scartata: %s", violazioni[0])
-        ristampa = fit_to_one_page(
-            provider, cv, profile, job, destinazione, lingua=lingua, max_compressioni=0
-        )
-        ristampa.compressioni = fit.compressioni
-        ristampa.compressioni_scartate = [*fit.compressioni_scartate, violazioni]
-        ristampa.usi = fit.usi
-        fit = ristampa
 
     return GeneratedCV(
         cv=fit.cv,
