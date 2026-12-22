@@ -4,6 +4,7 @@ import { useRouter } from "next/navigation";
 import { useState, useTransition } from "react";
 import { Check, Download, RefreshCw, Send, Sparkles } from "lucide-react";
 
+import { STATI_RIGENERABILI } from "@/components/cv/stati";
 import { TaskProgress } from "@/components/task-progress";
 import type { CvGenerato, StatoInvio } from "@/lib/applications";
 import { approvaCandidatura, generaCv, inviaCandidatura, segnaCandidaturaInviata } from "@/lib/cv-actions";
@@ -47,7 +48,6 @@ export function CvPanel({
   const [errore, setErrore] = useState<string | null>(null);
   const [erroreInvio, setErroreInvio] = useState<string | null>(null);
   const [chiedeConfermaAzienda, setChiedeConfermaAzienda] = useState(false);
-  const [approvato, setApprovato] = useState(cv?.status === "approved");
   const [inCorso, startTransition] = useTransition();
   const [invioInCorso, startInvio] = useTransition();
 
@@ -66,6 +66,14 @@ export function CvPanel({
 
   const aperto = task?.status === "pending" || task?.status === "running";
   const invioAperto = applyTask?.status === "pending" || applyTask?.status === "running";
+  // Dal server e non da uno stato locale: una rigenerazione toglie l'approvazione.
+  const stato = statoInvio?.status ?? cv?.status ?? null;
+  const rigenerabile = stato === null || STATI_RIGENERABILI.includes(stato);
+  const approvato = cv?.status === "approved";
+  // Nel Tier C ci si candida a mano dal link, prova a vuoto o no.
+  const inviabileAMano =
+    statoInvio?.status === "needs_human" &&
+    (!statoInvio.provaAVuoto || statoInvio.tier === "c_manual");
 
   function genera() {
     setErrore(null);
@@ -100,7 +108,6 @@ export function CvPanel({
         setErrore(esito.errore);
         return;
       }
-      setApprovato(true);
       router.refresh();
     });
   }
@@ -167,7 +174,7 @@ export function CvPanel({
           <button
             type="button"
             onClick={genera}
-            disabled={inCorso || aperto}
+            disabled={inCorso || aperto || !rigenerabile}
             className="border-input hover:bg-accent inline-flex h-9 items-center gap-2 rounded-lg border px-3 text-sm font-medium disabled:opacity-50"
           >
             {cv ? <RefreshCw className="size-4" /> : <Sparkles className="size-4" />}
@@ -201,8 +208,21 @@ export function CvPanel({
           {statoInvio?.status === "needs_human" ? (
             <button
               type="button"
+              onClick={() => invia(false)}
+              disabled={invioInCorso || invioAperto}
+              className="border-input hover:bg-accent inline-flex h-9 items-center gap-2 rounded-lg border px-3 text-sm font-medium disabled:opacity-50"
+            >
+              <Send className="size-4" />
+              Prepara di nuovo
+            </button>
+          ) : null}
+
+          {inviabileAMano ? (
+            <button
+              type="button"
               onClick={segnaInviata}
-              disabled={invioInCorso}
+              // A preparazione in corso il worker riscriverebbe lo stato sopra "inviata".
+              disabled={invioInCorso || invioAperto}
               className="bg-primary text-primary-foreground hover:bg-primary/90 inline-flex h-9 items-center gap-2 rounded-lg px-4 text-sm font-medium disabled:opacity-40"
             >
               <Check className="size-4" />
@@ -211,6 +231,19 @@ export function CvPanel({
           ) : null}
         </div>
       </div>
+
+      {!rigenerabile ? (
+        <p className="text-muted-foreground text-sm">
+          La candidatura è già partita: il CV non si rigenera, perché sovrascriverebbe la copia
+          che l&apos;azienda ha ricevuto.
+        </p>
+      ) : null}
+
+      {stato === "approved" || stato === "needs_human" ? (
+        <p className="text-muted-foreground text-sm">
+          Se rigeneri il CV torna «{STATO.cv_ready}» e servirà una nuova approvazione.
+        </p>
+      ) : null}
 
       {errore ? (
         <p role="alert" className="text-destructive text-sm">
@@ -258,18 +291,12 @@ export function CvPanel({
 
       <TaskProgress iniziale={applyTask} workerOnline={workerOnline} riepilogo={riepilogoInvio} />
 
-      {statoInvio?.status === "needs_human" ? (
-        <p className="text-muted-foreground bg-muted/40 rounded-xl p-4 text-sm leading-relaxed">
-          Il worker ha aperto il form (tier {statoInvio.tier}) e si è fermato prima di inviarlo:
-          controllalo sullo schermo del PC e premi invia <strong>tu, nel browser</strong>. Poi
-          torna qui e premi <strong>Segna come inviata</strong>.
-        </p>
-      ) : null}
+      {statoInvio?.status === "needs_human" ? <Preparazione invio={statoInvio} /> : null}
 
       {cv === null ? (
         <p className="text-muted-foreground bg-muted/40 rounded-xl p-4 text-sm leading-relaxed">
           Nessun CV per questo annuncio. Generarlo riscrive summary, punti e competenze sulle
-          parole di questa offerta, <strong>senza aggiungere niente</strong> che non sia già nel
+          parole dell&apos;annuncio, <strong>senza aggiungere niente</strong> che non sia già nel
           tuo CV: quello che il profilo non dice, il CV non lo dirà.
           {workerOnline
             ? null
@@ -279,6 +306,43 @@ export function CvPanel({
         <Contenuto cv={cv} pdfUrl={pdfUrl} />
       )}
     </section>
+  );
+}
+
+/** Cosa ha fatto davvero l'ultima preparazione, e cosa resta da fare a te. */
+function Preparazione({ invio }: { invio: StatoInvio }) {
+  return (
+    <p className="text-muted-foreground bg-muted/40 rounded-xl p-4 text-sm leading-relaxed">
+      {invio.tier === "c_manual" ? (
+        <>
+          Non c&apos;è un form diretto:{" "}
+          <a
+            href={invio.linkAnnuncio}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-foreground underline"
+          >
+            apri l&apos;annuncio
+          </a>{" "}
+          e candidati a mano. Poi torna qui e premi <strong>Segna come inviata</strong>.
+        </>
+      ) : invio.provaAVuoto ? (
+        <>
+          <strong className="text-foreground">Era una prova a vuoto</strong> (tier {invio.tier}):
+          nessun browser è stato aperto e non c&apos;è nessun form da inviare. Per prepararlo
+          davvero metti <span className="num">DRY_RUN=false</span> in{" "}
+          <span className="num">worker/.env</span>, riavvia il worker e premi{" "}
+          <strong>Prepara di nuovo</strong>.
+        </>
+      ) : (
+        <>
+          Il worker ha aperto il form (tier {invio.tier}) e si è fermato prima di inviarlo:
+          controllalo sullo schermo del PC e premi invia <strong>tu, nel browser</strong>. Poi
+          torna qui e premi <strong>Segna come inviata</strong>. Se il browser non c&apos;è più,
+          premi <strong>Prepara di nuovo</strong>.
+        </>
+      )}
+    </p>
   );
 }
 
@@ -381,10 +445,44 @@ function Diff({ cv }: { cv: CvGenerato }) {
         <div className="space-y-1">
           <p className="text-sm font-medium">Competenze</p>
           <p className="text-sm leading-relaxed">
-            <Evidenziato testo={[...cv.skills.hard, ...cv.skills.soft].join(" · ")} keywords={cv.keywords} />
+            {[...cv.skills.hard, ...cv.skills.soft].map((competenza, i) => (
+              <span key={i}>
+                {i > 0 ? " · " : ""}
+                <Evidenziato testo={competenza.testo} keywords={cv.keywords} />
+                {competenza.fonte ? (
+                  <span className="text-muted-foreground"> (nel tuo CV: {competenza.fonte})</span>
+                ) : null}
+              </span>
+            ))}
           </p>
         </div>
       ) : null}
+
+      {cv.informazioni.length ? (
+        <div className="space-y-2">
+          <p className="text-sm font-medium">
+            Informazioni aggiuntive — a sinistra la voce del pool da cui vengono
+          </p>
+          {cv.informazioni.map((voce, i) => (
+            <Coppia
+              key={`${voce.sourceId}-${i}`}
+              originale={voce.fonte}
+              mancante={
+                cv.poolIllegibile
+                  ? "Il pool di informazioni non si legge: controllalo nella pagina CV."
+                  : `La voce «${voce.sourceId}» non c'è più nel pool: la frase è ancora nel PDF.`
+              }
+              riscritto={voce.testo}
+              keywords={cv.keywords}
+            />
+          ))}
+        </div>
+      ) : null}
+
+      <p className="text-muted-foreground text-sm">
+        Recapiti, date, formazione, certificazioni e lingue sono copiati dal tuo CV senza
+        riscritture.
+      </p>
     </div>
   );
 }
@@ -491,7 +589,7 @@ function riepilogoGenerazione(result: Record<string, unknown>): string {
 function riepilogoInvio(result: Record<string, unknown>): string {
   const tier = typeof result.tier === "string" ? result.tier : "?";
 
-  if (result.dry_run) return `Dry-run (tier ${tier}): nessun browser aperto.`;
+  if (result.dry_run) return `Prova a vuoto (tier ${tier}): nessun browser aperto.`;
   if (tier === "c_manual") return "Nessun form diretto: apri il link e candidati a mano.";
 
   const compilati = Array.isArray(result.fields_filled) ? result.fields_filled.length : 0;
