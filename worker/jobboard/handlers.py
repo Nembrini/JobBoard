@@ -364,7 +364,7 @@ _CV_RIGENERABILE = frozenset(
 )
 
 
-def _cv_bloccato(session: Session, match_id: int) -> str | None:
+def cv_bloccato(session: Session, match_id: int) -> str | None:
     """Perche' il CV di questo match non si puo' rigenerare, o ``None``.
 
     Dall'invio in poi il PDF nel bucket e' la copia di quello che l'azienda ha
@@ -412,7 +412,7 @@ def generate_cv(ctx: Contesto) -> dict[str, Any]:
     ctx.avanza(5, "leggo annuncio e profilo")
     with session_scope() as session:
         # Prima di spendere una sola chiamata LLM.
-        bloccato = _cv_bloccato(session, match_id)
+        bloccato = cv_bloccato(session, match_id)
         if bloccato:
             raise TaskError(bloccato, definitivo=True)
 
@@ -476,7 +476,7 @@ def generate_cv(ctx: Contesto) -> dict[str, Any]:
         )
         # Ricontrollato: fra la prima lettura e qui sono passati minuti, e il
         # caricamento sovrascrive il PDF che nel frattempo puo' essere partito.
-        bloccato = _cv_bloccato(session, match_id)
+        bloccato = cv_bloccato(session, match_id)
     if bloccato:
         raise TaskError(bloccato, definitivo=True)
 

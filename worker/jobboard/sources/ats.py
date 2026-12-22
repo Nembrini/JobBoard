@@ -72,8 +72,7 @@ def join_locations(sedi: Iterable[object]) -> str | None:
 
 #: Firme degli ATS letti oggi, sull'URL che Filippo incolla: host e posizione del
 #: token. Bastano gli URL, senza scaricare la pagina, perche' questi quattro ATS
-#: tengono il token nel percorso o nel sottodominio. Le firme sono in
-#: ``research_notes/Monitoraggio siti career aziende/ats_endpoint_pubblici.md`` §4.
+#: tengono il token nel percorso o nel sottodominio.
 _FIRME: tuple[tuple[AtsType, re.Pattern[str]], ...] = (
     (
         AtsType.GREENHOUSE,

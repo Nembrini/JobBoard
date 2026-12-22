@@ -51,6 +51,7 @@ def generate_command(
     from ..ai.client import get_provider
     from ..config import get_settings
     from ..cv.generate import GenerationError, generate, storage_path_for
+    from ..handlers import cv_bloccato
     from ..store import load_applicant_info, load_profile
 
     settings = get_settings()
@@ -59,6 +60,11 @@ def generate_command(
         match = session.get(Match, match_id)
         if match is None:
             console.print(f"[red]Il match {match_id} non esiste.[/]")
+            raise typer.Exit(1)
+        # Solo con --upload: su disco si puo' rigenerare quanto si vuole, e' il PDF nel
+        # bucket a essere la copia di quello inviato.
+        if upload_pdf and (bloccato := cv_bloccato(session, match_id)):
+            console.print(f"[red]{bloccato}.[/]")
             raise typer.Exit(1)
         job = session.get(Job, match.job_id)
         if job is None:  # pragma: no cover - la FK lo impedisce

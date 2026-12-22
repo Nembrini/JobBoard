@@ -13,6 +13,7 @@ from sqlalchemy import engine_from_config, pool
 
 from alembic import context
 from jobboard.config import get_settings
+from jobboard.db import argomenti_tls
 
 # Import necessario: registra tutti i modelli su Base.metadata prima che Alembic
 # confronti lo schema. Senza, l'autogenerate produrrebbe un DROP di ogni tabella.
@@ -47,6 +48,9 @@ def run_migrations_online() -> None:
         config.get_section(config.config_ini_section, {}),
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
+        # Alembic apre una connessione sua: senza, le migration viaggerebbero senza
+        # verificare il certificato che il worker invece pretende.
+        connect_args=argomenti_tls(get_settings().database_url),
     )
 
     with connectable.connect() as connection:

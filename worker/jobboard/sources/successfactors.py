@@ -1,10 +1,9 @@
 """SAP SuccessFactors (Career Site Builder): il feed Google Jobs del sito di carriere.
 
 Ogni sito SuccessFactors pubblica ``/googlefeed.xml``: tutti gli annunci in una GET,
-descrizione completa compresa, senza chiave e senza paginazione. Le misure su
-Technoprobe e sugli altri otto siti provati sono in
-``research_notes/Ricerca ampia/successfactors_technoprobe.md``. Quello che il feed
-**non** dice, e come ci si rimedia:
+descrizione completa compresa, senza chiave e senza paginazione. Misurato
+su Technoprobe e su altri otto siti. Quello che il feed **non** dice, e come ci si
+rimedia:
 
 - **la data di pubblicazione.** Il feed ha solo ``g:expiration_date``, un valore a
   scorrimento (30 giorni dopo il controllo, uguale su tutti gli annunci). L'unica data

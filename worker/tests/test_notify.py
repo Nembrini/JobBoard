@@ -222,7 +222,7 @@ class _FakeSmtp:
     def __exit__(self, *exc: object) -> None:
         return None
 
-    def starttls(self) -> None:
+    def starttls(self, *, context: object = None) -> None:
         self.chiamate.append("starttls")
 
     def login(self, user: str, password: str) -> None:
