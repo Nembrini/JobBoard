@@ -109,7 +109,7 @@ function Riga({ riga, mailIncerta }: { riga: CandidaturaRow; mailIncerta?: strin
         {mailIncerta ? (
           <span
             className="block truncate text-xs text-amber-700 dark:text-amber-500"
-            title={`Abbinamento incerto, stato non modificato: ${mailIncerta}`}
+            title={`Da leggere tu, stato non modificato: ${mailIncerta}`}
           >
             Mail incerta: «{mailIncerta}»
           </span>

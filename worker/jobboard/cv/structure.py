@@ -14,7 +14,9 @@ import re
 import unicodedata
 from typing import Any
 
-from ..ai import LLMProvider, LLMUsage, get_provider
+from pydantic import ValidationError
+
+from ..ai import LLMError, LLMProvider, LLMUsage, get_provider
 from ..schemas import MasterProfile
 from ..schemas.profile import ALLA_CREAZIONE
 from .extract import ExtractedDocument
@@ -87,7 +89,11 @@ def structure(
 
     avvisi: list[str] = []
     data = _assign_ids(_normalize(result.value, avvisi))
-    profile = MasterProfile.model_validate(data, context=ALLA_CREAZIONE)
+    try:
+        profile = MasterProfile.model_validate(data, context=ALLA_CREAZIONE)
+    except ValidationError as exc:
+        # Con il consumo: la risposta si butta, ma e' stata pagata.
+        raise LLMError(f"il profilo estratto non e' valido: {exc}", result.usage) from exc
     return profile, avvisi + _warnings(profile, document), result.usage
 
 

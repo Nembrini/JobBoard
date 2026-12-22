@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from jobboard.ai.client import LLMResult, LLMUsage, _to_gemini_schema
+from jobboard.ai.client import LLMError, LLMResult, LLMUsage, _to_gemini_schema
 from jobboard.cv.extract import ExtractedDocument
 from jobboard.cv.structure import _assign_ids, _normalize, _warnings, structure
 from jobboard.schemas import Bullet, Contact, Experience, MasterProfile, Skills
@@ -304,5 +304,7 @@ def test_l_estrazione_applica_i_tetti_della_dashboard() -> None:
         generate_json=lambda *a, **k: LLMResult(risposta, LLMUsage("finto", 1, 1))
     )
 
-    with pytest.raises(ValueError, match="oltre il limite"):
+    with pytest.raises(LLMError, match="oltre il limite") as errore:
         structure(_doc(), provider=provider)  # type: ignore[arg-type]
+    # La risposta si butta, ma chi cattura deve poterne registrare il costo.
+    assert errore.value.usage == LLMUsage("finto", 1, 1)
