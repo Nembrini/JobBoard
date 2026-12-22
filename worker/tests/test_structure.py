@@ -9,12 +9,13 @@ danni silenziosi.
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 
 import pytest
 
-from jobboard.ai.client import _to_gemini_schema
+from jobboard.ai.client import LLMResult, LLMUsage, _to_gemini_schema
 from jobboard.cv.extract import ExtractedDocument
-from jobboard.cv.structure import _assign_ids, _normalize, _warnings
+from jobboard.cv.structure import _assign_ids, _normalize, _warnings, structure
 from jobboard.schemas import Bullet, Contact, Experience, MasterProfile, Skills
 
 # --- traduzione dello schema per Gemini --------------------------------------
@@ -283,3 +284,25 @@ def test_le_altre_date_di_fine_restano_come_prima(inizio: str, fine: str, atteso
 
     assert data["experiences"][0]["end"] == atteso
     assert avvisi == []
+
+
+def test_gli_id_lunghi_si_troncano_restando_unici() -> None:
+    """Un id oltre i 120 caratteri faceva sparire l'editor in dashboard."""
+    voce = {"company": "Azienda dal nome lunghissimo " * 5, "role": "Sviluppatore " * 5}
+    data = _assign_ids({"experiences": [{**voce, "bullets": [{}, {}]}, {**voce, "bullets": [{}]}]})
+
+    ids = [e["id"] for e in data["experiences"]]
+    ids += [b["id"] for e in data["experiences"] for b in e["bullets"]]
+    assert len(set(ids)) == len(ids)
+    assert max(len(i) for i in ids) <= 120
+    assert not any("--" in i for i in ids)
+
+
+def test_l_estrazione_applica_i_tetti_della_dashboard() -> None:
+    risposta = {"contact": {"full_name": "Ada", "phone": "1" * 5000}}
+    provider = SimpleNamespace(
+        generate_json=lambda *a, **k: LLMResult(risposta, LLMUsage("finto", 1, 1))
+    )
+
+    with pytest.raises(ValueError, match="oltre il limite"):
+        structure(_doc(), provider=provider)  # type: ignore[arg-type]

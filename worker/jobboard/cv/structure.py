@@ -16,6 +16,7 @@ from typing import Any
 
 from ..ai import LLMProvider, LLMUsage, get_provider
 from ..schemas import MasterProfile
+from ..schemas.profile import ALLA_CREAZIONE
 from .extract import ExtractedDocument
 
 log = logging.getLogger(__name__)
@@ -52,6 +53,10 @@ Struttura questo CV. La lingua del documento e' {language}.
 
 _SLUG_STRIP = re.compile(r"[^a-z0-9]+")
 
+#: La dashboard ha avuto per mesi un limite di 120 sugli id: 100 lascia posto ai
+#: suffissi dei bullet e dei doppioni.
+_MAX_SLUG = 100
+
 
 def structure(
     document: ExtractedDocument,
@@ -82,7 +87,7 @@ def structure(
 
     avvisi: list[str] = []
     data = _assign_ids(_normalize(result.value, avvisi))
-    profile = MasterProfile.model_validate(data)
+    profile = MasterProfile.model_validate(data, context=ALLA_CREAZIONE)
     return profile, avvisi + _warnings(profile, document), result.usage
 
 
@@ -181,7 +186,7 @@ def _normalize_month(value: Any) -> Any:
 def _slug(*parts: str, fallback: str) -> str:
     raw = "-".join(p for p in parts if p)
     ascii_only = unicodedata.normalize("NFKD", raw).encode("ascii", "ignore").decode()
-    slug = _SLUG_STRIP.sub("-", ascii_only.lower()).strip("-")
+    slug = _SLUG_STRIP.sub("-", ascii_only.lower())[:_MAX_SLUG].strip("-")
     return slug or fallback
 
 
