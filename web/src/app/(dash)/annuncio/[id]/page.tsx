@@ -1,9 +1,12 @@
 import Link from "next/link";
+import { notFound } from "next/navigation";
 import { ArrowLeft } from "lucide-react";
 
 import { MatchDetail } from "@/components/match-detail";
+import { SegnaVisto } from "@/components/segna-visto";
 import { SiteHeader } from "@/components/site-header";
 import { requireSession } from "@/lib/dal";
+import { matchIdDaUrl } from "@/lib/match-id";
 
 export const metadata = { title: "Annuncio" };
 
@@ -16,7 +19,8 @@ export const metadata = { title: "Annuncio" };
  */
 export default async function AnnuncioPage({ params }: PageProps<"/annuncio/[id]">) {
   await requireSession();
-  const { id } = await params;
+  const matchId = matchIdDaUrl((await params).id);
+  if (matchId === null) notFound();
 
   return (
     <>
@@ -29,7 +33,8 @@ export default async function AnnuncioPage({ params }: PageProps<"/annuncio/[id]
           <ArrowLeft className="size-4" />
           Tutti gli annunci
         </Link>
-        <MatchDetail matchId={Number.parseInt(id, 10)} />
+        <MatchDetail matchId={matchId} />
+        <SegnaVisto matchId={matchId} />
       </main>
     </>
   );

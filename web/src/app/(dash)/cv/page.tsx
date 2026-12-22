@@ -7,6 +7,7 @@ import { ProfileEditor } from "@/components/cv/profile-editor";
 import { SiteHeader } from "@/components/site-header";
 import { getApplicantInfo } from "@/lib/applicant-info-store";
 import { requireSession } from "@/lib/dal";
+import { FUSO } from "@/lib/format";
 import { getProfile } from "@/lib/profile";
 import { getWorkerStatus } from "@/lib/queries";
 import { signedUrl } from "@/lib/storage";
@@ -140,6 +141,7 @@ function Avviso({ grave = false, children }: { grave?: boolean; children: React.
 
 function dataIt(d: Date): string {
   return new Intl.DateTimeFormat("it-IT", {
+    timeZone: FUSO,
     day: "numeric",
     month: "short",
     year: "numeric",

@@ -32,9 +32,14 @@ export function SiteHeader({
   return (
     <header className="border-b">
       <div className="mx-auto flex w-full max-w-7xl flex-wrap items-center gap-x-6 gap-y-3 px-4 py-4 sm:px-6 lg:px-8">
-        <div className="flex min-w-0 items-baseline gap-4">
+        {/* Sette voci non stanno accanto al nome sotto i 1024px: lì il riquadro
+            si scioglie e la navigazione va a capo, su una riga (o due) sua. */}
+        <div className="flex min-w-0 items-baseline gap-4 max-lg:contents">
           <span className="font-heading text-lg font-semibold tracking-tight">Job Board</span>
-          <nav aria-label="Sezioni" className="flex items-center gap-1">
+          <nav
+            aria-label="Sezioni"
+            className="flex flex-wrap items-center gap-1 max-lg:order-last max-lg:-ml-3 max-lg:w-full"
+          >
             <LinkTab href="/" active={current === "annunci"}>
               Annunci
             </LinkTab>
@@ -59,7 +64,7 @@ export function SiteHeader({
           </nav>
         </div>
 
-        <div className="ml-auto flex items-center gap-5">
+        <div className="ml-auto flex flex-wrap items-center justify-end gap-x-5 gap-y-1 max-sm:w-full max-sm:justify-between">
           {/* L'heartbeat e' una query in piu': se e' lenta non deve trattenere
               il contenuto, che e' il motivo per cui si apre la pagina. */}
           <Suspense fallback={<span className="text-muted-foreground text-sm">worker …</span>}>
@@ -81,7 +86,7 @@ export function SiteHeader({
         </div>
 
         {subtitle ? (
-          <p className="text-muted-foreground w-full text-sm">{subtitle}</p>
+          <p className="text-muted-foreground w-full text-sm max-lg:order-last">{subtitle}</p>
         ) : null}
       </div>
     </header>

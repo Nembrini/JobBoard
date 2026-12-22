@@ -6,7 +6,7 @@ import { ResponseMetrics } from "@/components/response-metrics";
 import { SiteHeader } from "@/components/site-header";
 import { getCandidature, getResponseMetrics } from "@/lib/candidature";
 import { requireSession } from "@/lib/dal";
-import { getWorkerStatus } from "@/lib/queries";
+import { getMailIncerte, getWorkerStatus } from "@/lib/queries";
 import { getLatestTask } from "@/lib/tasks";
 
 export const metadata = { title: "Candidature" };
@@ -32,6 +32,7 @@ export default async function CandidaturePage(props: PageProps<"/candidature">) 
     getWorkerStatus(),
     getLatestTask("check_email"),
   ]);
+  const incerte = await getMailIncerte(candidature.righe.map((r) => r.applicationId));
 
   return (
     <>
@@ -54,7 +55,7 @@ export default async function CandidaturePage(props: PageProps<"/candidature">) 
 
         <ResponseMetrics metriche={metriche} />
 
-        <CandidatureTable righe={candidature.righe} />
+        <CandidatureTable righe={candidature.righe} incerte={incerte} />
 
         {candidature.pageCount > 1 ? (
           <nav className="flex items-center justify-between gap-4 pt-2" aria-label="Paginazione">

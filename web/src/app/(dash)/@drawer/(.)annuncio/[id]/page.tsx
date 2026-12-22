@@ -2,6 +2,7 @@ import { notFound } from "next/navigation";
 
 import { DrawerShell } from "@/components/drawer-shell";
 import { MatchDetail } from "@/components/match-detail";
+import { SegnaVisto } from "@/components/segna-visto";
 import { requireSession } from "@/lib/dal";
 import { matchIdDaUrl } from "@/lib/match-id";
 
@@ -21,6 +22,7 @@ export default async function AnnuncioInDrawer({ params }: PageProps<"/annuncio/
   return (
     <DrawerShell>
       <MatchDetail matchId={matchId} />
+      <SegnaVisto matchId={matchId} />
     </DrawerShell>
   );
 }

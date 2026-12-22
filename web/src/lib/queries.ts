@@ -5,6 +5,7 @@ import { and, asc, count, desc, eq, gte, inArray, isNotNull, ne, sql } from "dri
 
 import { getDb } from "@/db";
 import {
+  applicationEvent,
   job,
   jobRequirements,
   jobSourceLink,
@@ -313,6 +314,62 @@ export async function setMatchStatus(matchId: number, status: MatchStatus) {
     .where(eq(match.id, matchId))
     .limit(1);
   return rimasto[0] ?? null;
+}
+
+/**
+ * Il dettaglio è stato aperto: solo un annuncio mai aperto diventa «visto».
+ * Shortlist, nascosto e candidato restano come sono — per questo non passa da
+ * `setMatchStatus`, che da «visto» toglie dalla shortlist e ripristina un
+ * nascosto. Torna `true` se ha scritto.
+ */
+export async function markMatchSeen(matchId: number): Promise<boolean> {
+  await guard();
+  const toccate = await getDb()
+    .update(match)
+    .set({ status: "seen", updatedAt: new Date() })
+    .where(and(eq(match.id, matchId), eq(match.status, "new")))
+    .returning({ id: match.id });
+  return toccate.length > 0;
+}
+
+/**
+ * Per candidatura, l'oggetto dell'ultima mail «incerta» che nessun cambio di
+ * stato successivo ha superato.
+ *
+ * Il worker la registra senza toccare lo stato (`handlers.run_email_check`):
+ * se la dashboard non la mostrasse, un rifiuto o un colloquio resterebbero
+ * invisibili. Il cambio di stato ha l'ora del controllo, la mail la sua: basta
+ * scorrere in ordine di tempo.
+ */
+export async function getMailIncerte(applicationIds: number[]): Promise<Record<number, string>> {
+  await guard();
+  if (applicationIds.length === 0) return {};
+
+  const eventi = await getDb()
+    .select({
+      applicationId: applicationEvent.applicationId,
+      eventType: applicationEvent.eventType,
+      payload: applicationEvent.payload,
+    })
+    .from(applicationEvent)
+    .where(
+      and(
+        inArray(applicationEvent.applicationId, applicationIds),
+        inArray(applicationEvent.eventType, ["email_received", "status_changed"]),
+      ),
+    )
+    .orderBy(asc(applicationEvent.occurredAt));
+
+  const incerte: Record<number, string> = {};
+  for (const evento of eventi) {
+    if (evento.eventType === "status_changed") {
+      delete incerte[evento.applicationId];
+      continue;
+    }
+    const mail = evento.payload as { uncertain?: boolean; subject?: string } | null;
+    if (mail?.uncertain) incerte[evento.applicationId] = mail.subject || "(senza oggetto)";
+  }
+  return incerte;
 }
 
 /**

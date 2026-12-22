@@ -43,6 +43,7 @@ export function ApplicantInfoEditor({
   const [errore, setErrore] = useState<string | null>(null);
   const [salvato, setSalvato] = useState(false);
   const [inCorso, startTransition] = useTransition();
+  const [salvandoProposta, setSalvandoProposta] = useState(false);
 
   const modificato = JSON.stringify(bank) !== JSON.stringify(base);
 
@@ -51,11 +52,11 @@ export function ApplicantInfoEditor({
     setSalvato(false);
   }
 
+  /** Scrive e aggiorna solo `base`: `bank` può essere andato avanti mentre il salvataggio era in volo. */
   async function salva(nuovo: ApplicantInfoBank) {
     const esito = await salvaInformazioniApplicante(nuovo);
     if (!esito.ok) throw new Error(esito.errore);
     setBase(nuovo);
-    setBank(nuovo);
   }
 
   function salvaModifiche() {
@@ -78,9 +79,16 @@ export function ApplicantInfoEditor({
       label: proposta.label,
       text: proposta.text,
     };
-    const nuovo = { items: [...base.items, voce] };
-    await salva(nuovo);
-    router.refresh();
+    // Al server va la base salvata più la proposta, non `bank`: le modifiche in
+    // sospeso restano in sospeso, e a schermo la proposta si aggiunge a loro.
+    setSalvandoProposta(true);
+    try {
+      await salva({ items: [...base.items, voce] });
+      setBank((b) => ({ items: [...b.items, voce] }));
+      router.refresh();
+    } finally {
+      setSalvandoProposta(false);
+    }
   }
 
   return (
@@ -99,7 +107,9 @@ export function ApplicantInfoEditor({
         </p>
       </div>
 
-      {profilo ? <ProposteDalCv profilo={profilo} bank={base} onSalva={salvaProposta} /> : null}
+      {profilo ? (
+        <ProposteDalCv profilo={profilo} bank={base} occupato={inCorso} onSalva={salvaProposta} />
+      ) : null}
 
       <div className="space-y-4">
         {bank.items.map((voce, i) => (
@@ -139,7 +149,8 @@ export function ApplicantInfoEditor({
 
       <BarraSalvataggioInfo
         modificato={modificato}
-        inCorso={inCorso}
+        // Ogni salvataggio riscrive il pool intero: due in volo si cancellerebbero.
+        inCorso={inCorso || salvandoProposta}
         errore={errore}
         salvato={salvato}
         onSalva={salvaModifiche}
@@ -244,10 +255,13 @@ function BottoneCancellaTutte({ onConferma }: { onConferma: () => void }) {
 function ProposteDalCv({
   profilo,
   bank,
+  occupato,
   onSalva,
 }: {
   profilo: MasterProfile;
   bank: ApplicantInfoBank;
+  /** Il pool è già in salvataggio dalla barra in basso. */
+  occupato: boolean;
   onSalva: (proposta: { label: string; text: string }) => Promise<void>;
 }) {
   const proposte = useMemo(() => derivaInformazioniDalProfilo(profilo, bank), [profilo, bank]);
@@ -281,7 +295,7 @@ function ProposteDalCv({
             </span>
             <button
               type="button"
-              disabled={salvando !== null}
+              disabled={occupato || salvando !== null}
               onClick={async () => {
                 setErrore(null);
                 setSalvando(i);

@@ -1,4 +1,4 @@
-import { formatSource } from "@/lib/format";
+import { FUSO, formatSource } from "@/lib/format";
 import type { RunBatch } from "@/lib/run-history";
 
 /**
@@ -131,6 +131,7 @@ function StatusPill({ status }: { status: string }) {
 function dataOra(value: Date | null): string {
   if (!value || Number.isNaN(value.getTime())) return "—";
   return new Intl.DateTimeFormat("it-IT", {
+    timeZone: FUSO,
     day: "numeric",
     month: "short",
     hour: "2-digit",

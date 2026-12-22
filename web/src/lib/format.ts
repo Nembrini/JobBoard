@@ -159,16 +159,29 @@ export function formatAgo(minuti: number | null): string {
   return giorni === 1 ? "ieri" : `${giorni} g fa`;
 }
 
+/**
+ * Il server gira in UTC (Vercel): ogni data che si mostra va letta nel fuso di
+ * chi la guarda, o la run delle 07:00 compare alle 06:00.
+ */
+export const FUSO = "Europe/Rome";
+
+/** Il numero del giorno di calendario a Roma: a cavallo di mezzanotte contano le date, non le 24 ore. */
+function giornoCivile(istante: Date): number {
+  // `en-CA` scrive AAAA-MM-GG, che `Date.parse` legge come mezzanotte UTC.
+  const data = new Intl.DateTimeFormat("en-CA", { timeZone: FUSO }).format(istante);
+  return Date.parse(data) / 86_400_000;
+}
+
 export function formatDate(value: Date | string | null): string {
   if (!value) return "—";
   const data = typeof value === "string" ? new Date(value) : value;
   if (Number.isNaN(data.getTime())) return "—";
 
-  const giorni = Math.floor((Date.now() - data.getTime()) / 86_400_000);
+  const giorni = giornoCivile(new Date(Date.now())) - giornoCivile(data);
   if (giorni <= 0) return "oggi";
   if (giorni === 1) return "ieri";
   if (giorni < 30) return `${giorni} giorni fa`;
-  return new Intl.DateTimeFormat("it-IT", { day: "numeric", month: "short" }).format(data);
+  return new Intl.DateTimeFormat("it-IT", { timeZone: FUSO, day: "numeric", month: "short" }).format(data);
 }
 
 /**
