@@ -62,8 +62,17 @@ export function CandidatureTable({ righe }: { righe: CandidaturaRow[] }) {
 function Riga({ riga }: { riga: CandidaturaRow }) {
   const router = useRouter();
   const [stato, setStato] = useState(riga.status);
+  const [daServer, setDaServer] = useState(riga.status);
   const [pending, startTransition] = useTransition();
   const [errore, setErrore] = useState(false);
+
+  // La riga sopravvive al refresh: se il server dice altro (il controllo posta ha
+  // cambiato lo stato), vince lui. Come in `RowActions`.
+  if (riga.status !== daServer) {
+    setDaServer(riga.status);
+    setStato(riga.status);
+    setErrore(false);
+  }
 
   async function cambia(nuovo: string) {
     const precedente = stato;
