@@ -196,7 +196,7 @@ def run_pipeline(ctx: Contesto) -> dict[str, Any]:
     )
 
     messaggio_stadio2 = (
-        "rivaluto tutti gli annunci attivi"
+        "rivaluto gli annunci attivi, fino al tetto"
         if rescore
         else f"{raccolta.persisted_new} annunci nuovi, valuto la compatibilita'"
     )
@@ -302,6 +302,7 @@ def _riepilogo(
         "chiamate_llm": valutazione.llm_calls,
         "token": valutazione.input_tokens + valutazione.output_tokens,
         "non_valutati": len(valutazione.errors),
+        "oltre_il_tetto": valutazione.over_cap,
         # Puo' essere 0 anche a notifiche accese: nessun annuncio nuovo sopra
         # soglia non e' un errore, e' il caso comune di una run tranquilla.
         "notifica_annunci": notifica_annunci,

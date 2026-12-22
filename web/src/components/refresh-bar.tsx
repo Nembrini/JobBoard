@@ -161,6 +161,7 @@ function riepilogoRaccolta(result: Record<string, unknown>): string {
   const valutati = intero(result.valutati);
   const sopra = intero(result.sopra_soglia);
   const soglia = intero(result.soglia);
+  const fuori = intero(result.oltre_il_tetto);
   const cadute = Array.isArray(result.fonti_fallite) ? result.fonti_fallite.map(String) : [];
 
   const parti = [
@@ -168,6 +169,9 @@ function riepilogoRaccolta(result: Record<string, unknown>): string {
     `${valutati} valutati`,
     `${sopra} sopra la soglia di ${soglia}`,
   ];
+
+  // «Rivaluta tutto» si ferma al tetto di chiamate LLM: senza dirlo sembrerebbe completo.
+  if (fuori) parti.push(`${fuori} oltre il tetto, non valutati`);
 
   // Le fonti cadute si nominano: una raccolta magra e una fonte giù si
   // spiegano a vicenda, e senza il nome resterebbe solo la prima metà.
