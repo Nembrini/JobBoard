@@ -43,26 +43,18 @@ dependencies = [
     "lxml>=5.3",
     "py3langid>=0.3",
 
-    # --- matching ---
-    "rapidfuzz>=3.11",
-
     # --- generazione CV ---
     "jinja2>=3.1",
     "playwright>=1.49",
 
-    # --- storage ---
-    "storage3>=0.10",
-
-    # --- CLI e logging ---
+    # --- CLI ---
     "typer>=0.15",
     "rich>=13.9",
-    "structlog>=24.4",
 ]
 
 [project.optional-dependencies]
 dev = [
     "pytest>=8.3",
-    "pytest-asyncio>=0.25",
     "ruff>=0.9",
     "mypy>=1.14",
     "types-beautifulsoup4",
@@ -92,9 +84,8 @@ warn_return_any = true
 plugins = ["pydantic.mypy"]
 
 [[tool.mypy.overrides]]
-module = ["fastembed.*", "storage3.*", "pypdfium2.*", "pdfplumber.*", "py3langid.*"]
+module = ["fastembed.*", "pypdfium2.*", "pdfplumber.*", "py3langid.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-asyncio_mode = "auto"
